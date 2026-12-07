@@ -11,6 +11,7 @@ require('./services/logger.js');
 const express = require('express');
 const engine = require('ejs-mate');
 const os = require('os');
+const crypto = require('crypto');
 const multer = require('multer');
 const csrf = require('csrf');
 const { v4: uuidv4 } = require('uuid');
@@ -26,28 +27,56 @@ const { uploadVideo, upload, uploadThumbnail, uploadAudio } = require('./middlew
 const chunkUploadService = require('./services/chunkUploadService');
 const audioConverter = require('./services/audioConverter');
 const { ensureDirectories } = require('./utils/storage');
-const { getVideoInfo, generateThumbnail, generateImageThumbnail } = require('./utils/videoProcessor');
+const { getVideoInfo, extractVideoMetadata, generateThumbnail, generateImageThumbnail } = require('./utils/videoProcessor');
 const Video = require('./models/Video');
 const MediaFolder = require('./models/MediaFolder');
 const Playlist = require('./models/Playlist');
 const Stream = require('./models/Stream');
 const ffmpeg = require('fluent-ffmpeg');
-const ffmpegInstaller = require('@ffmpeg-installer/ffmpeg');
+const { configureFluentFfmpeg } = require('./utils/ffmpegPaths');
 const streamingService = require('./services/streamingService');
 const schedulerService = require('./services/schedulerService');
 const packageJson = require('./package.json');
-ffmpeg.setFfmpegPath(ffmpegInstaller.path);
-process.on('unhandledRejection', (reason, promise) => {
-  console.error('-----------------------------------');
-  console.error('UNHANDLED REJECTION AT:', promise);
-  console.error('REASON:', reason);
-  console.error('-----------------------------------');
-});
-process.on('uncaughtException', (error) => {
-  console.error('-----------------------------------');
-  console.error('UNCAUGHT EXCEPTION:', error);
-  console.error('-----------------------------------');
-});
+configureFluentFfmpeg(ffmpeg);
+
+function sanitizeBitrate(value, fallback = 2500) {
+  const parsed = parseInt(value, 10);
+  if (!Number.isFinite(parsed)) return fallback;
+  return Math.min(60000, Math.max(500, parsed));
+}
+
+function sanitizeFps(value, fallback = 30) {
+  const parsed = parseInt(value, 10);
+  if (!Number.isFinite(parsed)) return fallback;
+  return Math.min(60, Math.max(1, parsed));
+}
+
+function sanitizeResolution(value, fallback = '1280x720') {
+  if (typeof value !== 'string') return fallback;
+  const trimmed = value.trim().split(' ')[0];
+  if (!/^\d{2,4}x\d{2,4}$/i.test(trimmed)) return fallback;
+  const [wStr, hStr] = trimmed.toLowerCase().split('x');
+  const w = Math.min(7680, Math.max(16, parseInt(wStr, 10)));
+  const h = Math.min(7680, Math.max(16, parseInt(hStr, 10)));
+  return `${w - (w % 2)}x${h - (h % 2)}`;
+}
+
+function generateVideoThumbnailSafe(videoPath, thumbnailFilename, size = '854x480') {
+  return new Promise((resolve) => {
+    ffmpeg(videoPath)
+      .screenshots({
+        timestamps: ['10%'],
+        filename: thumbnailFilename,
+        folder: path.join(__dirname, 'public', 'uploads', 'thumbnails'),
+        size
+      })
+      .on('end', () => resolve(`/uploads/thumbnails/${thumbnailFilename}`))
+      .on('error', (err) => {
+        console.warn('Thumbnail generation warning (non-fatal):', err.message);
+        resolve(null);
+      });
+  });
+}
 const app = express();
 app.set("trust proxy", 1);
 const port = process.env.PORT || 7575;
@@ -130,6 +159,7 @@ app.use(session({
   cookie: {
     httpOnly: true,
     secure: process.env.NODE_ENV === 'production',
+    sameSite: 'lax',
     maxAge: 24 * 60 * 60 * 1000
   }
 }));
@@ -166,6 +196,46 @@ app.use(function (req, res, next) {
 app.engine('ejs', engine);
 app.set('view engine', 'ejs');
 app.set('views', path.join(__dirname, 'views'));
+app.use('/uploads/temp', (req, res) => {
+  return res.status(403).send('Access denied');
+});
+
+app.use(['/uploads/videos', '/uploads/audio'], async (req, res, next) => {
+  if (!req.session || !req.session.userId) {
+    return res.status(401).send('Authentication required');
+  }
+  try {
+    let decodedPath;
+    try {
+      decodedPath = decodeURIComponent(req.path || '');
+    } catch (e) {
+      return res.status(400).send('Invalid path');
+    }
+    const cleanFilename = path.basename(decodedPath);
+    if (!cleanFilename || decodedPath.includes('..') || `/${cleanFilename}` !== decodedPath) {
+      return res.status(403).send('Access denied');
+    }
+    const expectedFilepath = `${req.baseUrl}/${cleanFilename}`;
+    const ownerRow = await new Promise((resolve, reject) => {
+      db.get('SELECT user_id FROM videos WHERE filepath = ?', [expectedFilepath], (err, row) => {
+        if (err) return reject(err);
+        resolve(row);
+      });
+    });
+    if (ownerRow && ownerRow.user_id === req.session.userId) {
+      return next();
+    }
+    const currentUser = await User.findById(req.session.userId);
+    if (currentUser && currentUser.user_role === 'admin' && ownerRow) {
+      return next();
+    }
+    return res.status(403).send('Access denied');
+  } catch (error) {
+    console.error('Error authorizing upload access:', error);
+    return res.status(500).send('Authorization check failed');
+  }
+});
+
 app.use(express.static(path.join(__dirname, 'public'), {
   maxAge: '1d',
   etag: true,
@@ -189,8 +259,8 @@ app.use('/uploads', function (req, res, next) {
   res.header('Expires', '0');
   next();
 });
-app.use(express.urlencoded({ extended: true, limit: '50gb' }));
-app.use(express.json({ limit: '50gb' }));
+app.use(express.urlencoded({ extended: true, limit: '10mb' }));
+app.use(express.json({ limit: '10mb' }));
 
 const csrfProtection = function (req, res, next) {
   if ((req.path === '/login' && req.method === 'POST') ||
@@ -1677,23 +1747,37 @@ app.post('/upload/video', isAuthenticated, uploadVideo.single('video'), async (r
       return res.status(400).json({ error: 'No video file provided' });
     }
     const { filename, originalname, path: videoPath, mimetype, size } = req.file;
-    const thumbnailName = path.basename(filename, path.extname(filename)) + '.jpg';
-    const videoInfo = await getVideoInfo(videoPath);
-    const thumbnailRelativePath = await generateThumbnail(videoPath, thumbnailName)
-      .then(() => `/uploads/thumbnails/${thumbnailName}`)
-      .catch(() => null);
-    let format = 'unknown';
+    const thumbnailName = `thumb-${path.parse(filename).name}.jpg`;
+    let meta;
+    try {
+      meta = await extractVideoMetadata(videoPath);
+    } catch (probeErr) {
+      if (fs.existsSync(videoPath)) {
+        fs.unlinkSync(videoPath);
+      }
+      throw probeErr;
+    }
+    const thumbnailRelativePath = await generateVideoThumbnailSafe(videoPath, thumbnailName, '320x180');
+    const ext = path.extname(filename).toLowerCase().replace('.', '');
+    let format = ext || 'unknown';
     if (mimetype === 'video/mp4') format = 'mp4';
-    else if (mimetype === 'video/avi') format = 'avi';
+    else if (mimetype === 'video/avi' || mimetype === 'video/x-msvideo') format = 'avi';
     else if (mimetype === 'video/quicktime') format = 'mov';
+    else if (mimetype === 'video/x-matroska' || mimetype === 'video/mkv') format = 'mkv';
     const videoData = {
       title: path.basename(originalname, path.extname(originalname)),
       original_filename: originalname,
       filepath: `/uploads/videos/${filename}`,
       thumbnail_path: thumbnailRelativePath,
       file_size: size,
-      duration: videoInfo.duration,
+      duration: meta.duration || 0,
       format: format,
+      resolution: meta.resolution || '',
+      bitrate: meta.bitrate,
+      fps: meta.fps,
+      video_codec: meta.video_codec,
+      audio_codec: meta.audio_codec,
+      pix_fmt: meta.pix_fmt,
       user_id: req.session.userId
     };
     const video = await Video.create(videoData);
@@ -1752,6 +1836,9 @@ app.post('/api/videos/upload', isAuthenticated, (req, res, next) => {
     if (folderId) {
       const folder = await MediaFolder.findById(folderId, req.session.userId);
       if (!folder) {
+        if (req.file.path && fs.existsSync(req.file.path)) {
+          fs.unlinkSync(req.file.path);
+        }
         return res.status(404).json({ success: false, error: 'Folder not found' });
       }
     }
@@ -1761,7 +1848,6 @@ app.post('/api/videos/upload', isAuthenticated, (req, res, next) => {
       const currentUsage = await User.getDiskUsage(req.session.userId);
       const newTotal = currentUsage + req.file.size;
       if (newTotal > user.disk_limit) {
-        const fs = require('fs');
         const fullFilePath = path.join(__dirname, 'public', 'uploads', 'videos', req.file.filename);
         if (fs.existsSync(fullFilePath)) {
           fs.unlinkSync(fullFilePath);
@@ -1773,78 +1859,50 @@ app.post('/api/videos/upload', isAuthenticated, (req, res, next) => {
       }
     }
 
-    let title = path.parse(req.file.originalname).name;
+    const title = path.parse(req.file.originalname).name;
     const filePath = `/uploads/videos/${req.file.filename}`;
     const fullFilePath = path.join(__dirname, 'public', filePath);
     const fileSize = req.file.size;
-    await new Promise((resolve, reject) => {
-      ffmpeg.ffprobe(fullFilePath, (err, metadata) => {
-        if (err) {
-          console.error('Error extracting metadata:', err);
-          return reject(err);
-        }
-        const videoStream = metadata.streams.find(stream => stream.codec_type === 'video');
-        const duration = metadata.format.duration || 0;
-        const format = metadata.format.format_name || '';
-        const resolution = videoStream ? `${videoStream.width}x${videoStream.height}` : '';
-        const bitrate = metadata.format.bit_rate ?
-          Math.round(parseInt(metadata.format.bit_rate) / 1000) :
-          null;
-        let fps = null;
-        if (videoStream && videoStream.avg_frame_rate) {
-          const fpsRatio = videoStream.avg_frame_rate.split('/');
-          if (fpsRatio.length === 2 && parseInt(fpsRatio[1]) !== 0) {
-            fps = Math.round((parseInt(fpsRatio[0]) / parseInt(fpsRatio[1]) * 100)) / 100;
-          } else {
-            fps = parseInt(fpsRatio[0]) || null;
-          }
-        }
-        const thumbnailFilename = `thumb-${path.parse(req.file.filename).name}.jpg`;
-        const thumbnailPath = `/uploads/thumbnails/${thumbnailFilename}`;
-        const fullThumbnailPath = path.join(__dirname, 'public', thumbnailPath);
-        ffmpeg(fullFilePath)
-          .screenshots({
-            timestamps: ['10%'],
-            filename: thumbnailFilename,
-            folder: path.join(__dirname, 'public', 'uploads', 'thumbnails'),
-            size: '854x480'
-          })
-          .on('end', async () => {
-            try {
-              const videoData = {
-              title,
-              filepath: filePath,
-              thumbnail_path: thumbnailPath,
-              file_size: fileSize,
-              duration,
-              format,
-              resolution,
-              bitrate,
-              fps,
-              user_id: req.session.userId,
-              folder_id: folderId
-            };
-              const video = await Video.create(videoData);
-              res.json({
-                success: true,
-                message: 'Video uploaded successfully',
-                video
-              });
-              resolve();
-            } catch (dbError) {
-              console.error('Database error:', dbError);
-              reject(dbError);
-            }
-          })
-          .on('error', (err) => {
-            console.error('Error creating thumbnail:', err);
-            reject(err);
-          });
-      });
+
+    let meta;
+    try {
+      meta = await extractVideoMetadata(fullFilePath);
+    } catch (probeErr) {
+      if (fs.existsSync(fullFilePath)) {
+        fs.unlinkSync(fullFilePath);
+      }
+      throw probeErr;
+    }
+
+    const thumbnailFilename = `thumb-${path.parse(req.file.filename).name}.jpg`;
+    const thumbnailPath = await generateVideoThumbnailSafe(fullFilePath, thumbnailFilename, '854x480');
+
+    const video = await Video.create({
+      title,
+      filepath: filePath,
+      thumbnail_path: thumbnailPath,
+      file_size: fileSize,
+      duration: meta.duration || 0,
+      format: meta.format || '',
+      resolution: meta.resolution || '',
+      bitrate: meta.bitrate,
+      fps: meta.fps,
+      video_codec: meta.video_codec,
+      audio_codec: meta.audio_codec,
+      pix_fmt: meta.pix_fmt,
+      user_id: req.session.userId,
+      folder_id: folderId
+    });
+
+    res.json({
+      success: true,
+      message: 'Video uploaded successfully',
+      video
     });
   } catch (error) {
     console.error('Upload error details:', error);
     res.status(500).json({ 
+      success: false,
       error: 'Failed to upload video',
       details: error.message 
     });
@@ -1896,6 +1954,9 @@ app.post('/api/audio/upload', isAuthenticated, (req, res, next) => {
     if (folderId) {
       const folder = await MediaFolder.findById(folderId, req.session.userId);
       if (!folder) {
+        if (req.file.path && fs.existsSync(req.file.path)) {
+          fs.unlinkSync(req.file.path);
+        }
         return res.status(404).json({ success: false, error: 'Folder not found' });
       }
     }
@@ -1935,6 +1996,7 @@ app.post('/api/audio/upload', isAuthenticated, (req, res, next) => {
       resolution: null,
       bitrate: audioInfo.bitrate,
       fps: null,
+      audio_codec: audioInfo.codec || 'aac',
       user_id: req.session.userId,
       folder_id: folderId
     };
@@ -1967,10 +2029,10 @@ app.post('/api/videos/chunk/init', isAuthenticated, async (req, res) => {
         return res.status(404).json({ success: false, error: 'Folder not found' });
       }
     }
-    const allowedExts = ['.mp4', '.avi', '.mov'];
+    const allowedExts = ['.mp4', '.avi', '.mov', '.mkv'];
     const ext = path.extname(filename).toLowerCase();
     if (!allowedExts.includes(ext)) {
-      return res.status(400).json({ success: false, error: 'Only .mp4, .avi, and .mov formats are allowed' });
+      return res.status(400).json({ success: false, error: 'Only .mp4, .avi, .mov, and .mkv formats are allowed' });
     }
 
     const user = await User.findById(req.session.userId);
@@ -2002,9 +2064,12 @@ app.post('/api/videos/chunk/init', isAuthenticated, async (req, res) => {
 app.post('/api/videos/chunk/upload', isAuthenticated, express.raw({ type: 'application/octet-stream', limit: '60mb' }), async (req, res) => {
   try {
     const uploadId = req.headers['x-upload-id'];
-    const chunkIndex = parseInt(req.headers['x-chunk-index'], 10);
-    if (!uploadId || isNaN(chunkIndex)) {
-      return res.status(400).json({ success: false, error: 'Missing upload ID or chunk index' });
+    const chunkIndex = Number(req.headers['x-chunk-index']);
+    if (!uploadId || !chunkUploadService.isValidUploadId(uploadId)) {
+      return res.status(400).json({ success: false, error: 'Invalid upload ID' });
+    }
+    if (!Number.isInteger(chunkIndex) || chunkIndex < 0) {
+      return res.status(400).json({ success: false, error: 'Invalid chunk index' });
     }
     const info = await chunkUploadService.getUploadInfo(uploadId);
     if (!info) {
@@ -2012,6 +2077,9 @@ app.post('/api/videos/chunk/upload', isAuthenticated, express.raw({ type: 'appli
     }
     if (info.userId !== req.session.userId) {
       return res.status(403).json({ success: false, error: 'Not authorized' });
+    }
+    if (chunkIndex >= info.totalChunks) {
+      return res.status(400).json({ success: false, error: 'Chunk index out of range' });
     }
     const result = await chunkUploadService.saveChunk(uploadId, chunkIndex, req.body);
     res.json({ success: true, ...result });
@@ -2023,6 +2091,9 @@ app.post('/api/videos/chunk/upload', isAuthenticated, express.raw({ type: 'appli
 
 app.get('/api/videos/chunk/status/:uploadId', isAuthenticated, async (req, res) => {
   try {
+    if (!chunkUploadService.isValidUploadId(req.params.uploadId)) {
+      return res.status(400).json({ success: false, error: 'Invalid upload ID' });
+    }
     const info = await chunkUploadService.getUploadInfo(req.params.uploadId);
     if (!info) {
       return res.status(404).json({ success: false, error: 'Upload session not found' });
@@ -2042,11 +2113,87 @@ app.get('/api/videos/chunk/status/:uploadId', isAuthenticated, async (req, res) 
   }
 });
 
+const chunkCompleteJobs = new Map();
+const activeChunkMergeByUpload = new Map();
+
+async function finalizeChunkUpload(uploadId, info, userId, onStage = () => {}) {
+  onStage('merging', 'Merging uploaded chunks...');
+  const result = await chunkUploadService.mergeChunks(uploadId);
+  await chunkUploadService.cleanupUpload(uploadId);
+
+  const title = path.parse(info.filename).name;
+  const fullFilePath = result.fullPath;
+
+  let meta;
+  try {
+    onStage('metadata', 'Analyzing video metadata...');
+    meta = await extractVideoMetadata(fullFilePath);
+  } catch (probeErr) {
+    if (fs.existsSync(fullFilePath)) {
+      fs.unlinkSync(fullFilePath);
+    }
+    throw probeErr;
+  }
+
+  onStage('thumbnail', 'Generating thumbnail...');
+  const thumbnailFilename = `thumb-${path.parse(result.filename).name}.jpg`;
+  const thumbnailPath = await generateVideoThumbnailSafe(fullFilePath, thumbnailFilename, '854x480');
+
+  try {
+    const video = await Video.create({
+      title,
+      filepath: result.filepath,
+      thumbnail_path: thumbnailPath,
+      file_size: result.fileSize,
+      duration: meta.duration || 0,
+      format: meta.format || '',
+      resolution: meta.resolution || '',
+      bitrate: meta.bitrate,
+      fps: meta.fps,
+      video_codec: meta.video_codec,
+      audio_codec: meta.audio_codec,
+      pix_fmt: meta.pix_fmt,
+      user_id: userId,
+      folder_id: info.folderId || null
+    });
+    return video;
+  } catch (dbErr) {
+    if (fs.existsSync(fullFilePath)) {
+      fs.unlinkSync(fullFilePath);
+    }
+    if (thumbnailPath) {
+      const fullThumb = path.join(__dirname, 'public', thumbnailPath);
+      if (fs.existsSync(fullThumb)) {
+        fs.unlinkSync(fullThumb);
+      }
+    }
+    throw dbErr;
+  }
+}
+
+app.get('/api/videos/chunk/complete-status/:jobId', isAuthenticated, async (req, res) => {
+  const job = chunkCompleteJobs.get(req.params.jobId);
+  if (!job) {
+    return res.status(404).json({ success: false, error: 'Upload finalization job not found' });
+  }
+  if (job.userId !== req.session.userId) {
+    return res.status(403).json({ success: false, error: 'Not authorized' });
+  }
+  return res.json({
+    success: true,
+    status: job.status,
+    stage: job.stage,
+    message: job.message,
+    video: job.video || null,
+    error: job.error || null
+  });
+});
+
 app.post('/api/videos/chunk/complete', isAuthenticated, async (req, res) => {
   try {
-    const { uploadId } = req.body;
-    if (!uploadId) {
-      return res.status(400).json({ success: false, error: 'Missing upload ID' });
+    const { uploadId, async: runAsync } = req.body;
+    if (!uploadId || !chunkUploadService.isValidUploadId(uploadId)) {
+      return res.status(400).json({ success: false, error: 'Invalid upload ID' });
     }
     const info = await chunkUploadService.getUploadInfo(uploadId);
     if (!info) {
@@ -2055,61 +2202,63 @@ app.post('/api/videos/chunk/complete', isAuthenticated, async (req, res) => {
     if (info.userId !== req.session.userId) {
       return res.status(403).json({ success: false, error: 'Not authorized' });
     }
-    const result = await chunkUploadService.mergeChunks(uploadId);
-    const title = path.parse(info.filename).name;
-    const fullFilePath = result.fullPath;
-    const videoData = await new Promise((resolve, reject) => {
-      ffmpeg.ffprobe(fullFilePath, (err, metadata) => {
-        if (err) {
-          console.error('Error extracting metadata:', err);
-          return reject(err);
-        }
-        const videoStream = metadata.streams.find(stream => stream.codec_type === 'video');
-        const duration = metadata.format.duration || 0;
-        const format = metadata.format.format_name || '';
-        const resolution = videoStream ? `${videoStream.width}x${videoStream.height}` : '';
-        const bitrate = metadata.format.bit_rate ? Math.round(parseInt(metadata.format.bit_rate) / 1000) : null;
-        let fps = null;
-        if (videoStream && videoStream.avg_frame_rate) {
-          const fpsRatio = videoStream.avg_frame_rate.split('/');
-          if (fpsRatio.length === 2 && parseInt(fpsRatio[1]) !== 0) {
-            fps = Math.round((parseInt(fpsRatio[0]) / parseInt(fpsRatio[1]) * 100)) / 100;
-          } else {
-            fps = parseInt(fpsRatio[0]) || null;
-          }
-        }
-        const thumbnailFilename = `thumb-${path.parse(result.filename).name}.jpg`;
-        const thumbnailPath = `/uploads/thumbnails/${thumbnailFilename}`;
-        ffmpeg(fullFilePath)
-          .screenshots({
-            timestamps: ['10%'],
-            filename: thumbnailFilename,
-            folder: path.join(__dirname, 'public', 'uploads', 'thumbnails'),
-            size: '854x480'
-          })
-          .on('end', async () => {
-            resolve({
-              title,
-              filepath: result.filepath,
-              thumbnail_path: thumbnailPath,
-              file_size: result.fileSize,
-              duration,
-              format,
-              resolution,
-              bitrate,
-              fps,
-              user_id: req.session.userId,
-              folder_id: info.folderId || null
-            });
-          })
-          .on('error', (err) => {
-            console.error('Error creating thumbnail:', err);
-            reject(err);
-          });
+
+    if (runAsync === true) {
+      const existingJobId = activeChunkMergeByUpload.get(uploadId);
+      if (existingJobId && chunkCompleteJobs.has(existingJobId)) {
+        return res.status(202).json({
+          success: true,
+          processing: true,
+          jobId: existingJobId
+        });
+      }
+
+      const jobId = uuidv4();
+      const jobState = {
+        jobId,
+        uploadId,
+        userId: req.session.userId,
+        status: 'processing',
+        stage: 'merging',
+        message: 'Merging uploaded chunks...',
+        video: null,
+        error: null
+      };
+      chunkCompleteJobs.set(jobId, jobState);
+      activeChunkMergeByUpload.set(uploadId, jobId);
+
+      finalizeChunkUpload(uploadId, info, req.session.userId, (stage, message) => {
+        jobState.stage = stage;
+        jobState.message = message;
+      })
+        .then((video) => {
+          jobState.status = 'complete';
+          jobState.stage = 'complete';
+          jobState.message = 'Video uploaded successfully';
+          jobState.video = video;
+        })
+        .catch((err) => {
+          console.error('Async chunk complete error:', err);
+          jobState.status = 'failed';
+          jobState.stage = 'failed';
+          jobState.message = err.message || 'Failed to complete upload';
+          jobState.error = err.message || 'Failed to complete upload';
+        })
+        .finally(() => {
+          activeChunkMergeByUpload.delete(uploadId);
+          setTimeout(() => {
+            chunkCompleteJobs.delete(jobId);
+          }, 10 * 60 * 1000);
+        });
+
+      return res.status(202).json({
+        success: true,
+        processing: true,
+        jobId
       });
-    });
-    const video = await Video.create(videoData);
-    await chunkUploadService.cleanupUpload(uploadId);
+    }
+
+    const video = await finalizeChunkUpload(uploadId, info, req.session.userId);
     res.json({ success: true, message: 'Video uploaded successfully', video });
   } catch (error) {
     console.error('Chunk complete error:', error);
@@ -2120,8 +2269,8 @@ app.post('/api/videos/chunk/complete', isAuthenticated, async (req, res) => {
 app.post('/api/videos/chunk/pause', isAuthenticated, async (req, res) => {
   try {
     const { uploadId } = req.body;
-    if (!uploadId) {
-      return res.status(400).json({ success: false, error: 'Missing upload ID' });
+    if (!uploadId || !chunkUploadService.isValidUploadId(uploadId)) {
+      return res.status(400).json({ success: false, error: 'Invalid upload ID' });
     }
     const info = await chunkUploadService.getUploadInfo(uploadId);
     if (!info) {
@@ -2140,6 +2289,9 @@ app.post('/api/videos/chunk/pause', isAuthenticated, async (req, res) => {
 
 app.delete('/api/videos/chunk/:uploadId', isAuthenticated, async (req, res) => {
   try {
+    if (!chunkUploadService.isValidUploadId(req.params.uploadId)) {
+      return res.status(400).json({ success: false, error: 'Invalid upload ID' });
+    }
     const info = await chunkUploadService.getUploadInfo(req.params.uploadId);
     if (info && info.userId === req.session.userId) {
       await chunkUploadService.cleanupUpload(req.params.uploadId);
@@ -2210,31 +2362,70 @@ app.get('/stream/:videoId', isAuthenticated, async (req, res) => {
       return res.status(403).send('You do not have permission to access this video');
     }
     const videoPath = path.join(__dirname, 'public', video.filepath);
+    if (!fs.existsSync(videoPath)) {
+      return res.status(404).send('Media file not found');
+    }
     const stat = fs.statSync(videoPath);
     const fileSize = stat.size;
+    const ext = path.extname(videoPath).toLowerCase();
+    const mimeTypes = {
+      '.mp4': 'video/mp4',
+      '.mov': 'video/quicktime',
+      '.avi': 'video/x-msvideo',
+      '.mkv': 'video/x-matroska',
+      '.m4a': 'audio/mp4',
+      '.aac': 'audio/aac',
+      '.mp3': 'audio/mpeg',
+      '.wav': 'audio/wav',
+      '.ogg': 'audio/ogg',
+      '.flac': 'audio/flac'
+    };
+    const contentType = mimeTypes[ext] || 'application/octet-stream';
     const range = req.headers.range;
     res.setHeader('Content-Disposition', 'inline');
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Cache-Control', 'no-store');
     if (range) {
-      const parts = range.replace(/bytes=/, '').split('-');
-      const start = parseInt(parts[0], 10);
-      const end = parts[1] ? parseInt(parts[1], 10) : fileSize - 1;
+      const match = range.match(/^bytes=(\d*)-(\d*)$/);
+      if (!match) {
+        res.setHeader('Content-Range', `bytes */${fileSize}`);
+        return res.status(416).end();
+      }
+      const start = match[1] ? parseInt(match[1], 10) : 0;
+      const end = match[2] ? parseInt(match[2], 10) : fileSize - 1;
+      if (Number.isNaN(start) || Number.isNaN(end) || start < 0 || start >= fileSize || end >= fileSize || start > end) {
+        res.setHeader('Content-Range', `bytes */${fileSize}`);
+        return res.status(416).end();
+      }
       const chunkSize = (end - start) + 1;
       const file = fs.createReadStream(videoPath, { start, end });
+      res.on('close', () => file.destroy());
+      file.on('error', (err) => {
+        console.error('Stream read error:', err);
+        if (!res.headersSent) res.status(500).end();
+        else res.end();
+      });
       res.writeHead(206, {
         'Content-Range': `bytes ${start}-${end}/${fileSize}`,
         'Accept-Ranges': 'bytes',
         'Content-Length': chunkSize,
-        'Content-Type': 'video/mp4',
+        'Content-Type': contentType,
       });
       file.pipe(res);
     } else {
-      res.writeHead(200, {
-        'Content-Length': fileSize,
-        'Content-Type': 'video/mp4',
+      const file = fs.createReadStream(videoPath);
+      res.on('close', () => file.destroy());
+      file.on('error', (err) => {
+        console.error('Stream read error:', err);
+        if (!res.headersSent) res.status(500).end();
+        else res.end();
       });
-      fs.createReadStream(videoPath).pipe(res);
+      res.writeHead(200, {
+        'Accept-Ranges': 'bytes',
+        'Content-Length': fileSize,
+        'Content-Type': contentType,
+      });
+      file.pipe(res);
     }
   } catch (error) {
     console.error('Streaming error:', error);
@@ -2561,11 +2752,14 @@ app.get('/auth/youtube', isAuthenticated, async (req, res) => {
       'https://www.googleapis.com/auth/youtube'
     ];
     
+    const oauthState = crypto.randomBytes(24).toString('hex');
+    req.session.youtubeOAuthState = oauthState;
+
     const authUrl = oauth2Client.generateAuthUrl({
       access_type: 'offline',
       scope: scopes,
       prompt: 'consent',
-      state: req.session.userId
+      state: oauthState
     });
     
     res.redirect(authUrl);
@@ -2578,10 +2772,20 @@ app.get('/auth/youtube', isAuthenticated, async (req, res) => {
 app.get('/auth/youtube/callback', isAuthenticated, async (req, res) => {
   try {
     const { code, error, state } = req.query;
-    
+    const expectedState = req.session.youtubeOAuthState;
+    delete req.session.youtubeOAuthState;
+
     if (error) {
       console.error('YouTube OAuth error:', error);
       return res.redirect(`/settings?error=${encodeURIComponent(error)}&activeTab=integration`);
+    }
+
+    const stateStr = typeof state === 'string' ? state : '';
+    const expectedStr = typeof expectedState === 'string' ? expectedState : '';
+    const stateBuf = Buffer.from(stateStr, 'utf8');
+    const expectedBuf = Buffer.from(expectedStr, 'utf8');
+    if (!expectedStr || stateBuf.length !== expectedBuf.length || !crypto.timingSafeEqual(stateBuf, expectedBuf)) {
+      return res.redirect('/settings?error=Invalid OAuth state. Please try connecting again.&activeTab=integration');
     }
     
     if (!code) {
@@ -2763,27 +2967,18 @@ async function processGoogleDriveImport(jobId, fileId, userId, folderId = null) 
       videoInfo = { duration: 0 };
     }
     
-    let resolution = '';
-    let bitrate = null;
+    let meta = {
+      duration: videoInfo.duration || 0,
+      resolution: '',
+      bitrate: null,
+      fps: null,
+      video_codec: null,
+      audio_codec: null,
+      pix_fmt: null
+    };
     
     try {
-      const metadata = await new Promise((resolve, reject) => {
-        const timeout = setTimeout(() => reject(new Error('ffprobe timeout')), 30000);
-        ffmpeg.ffprobe(result.localFilePath, (err, metadata) => {
-          clearTimeout(timeout);
-          if (err) return reject(err);
-          resolve(metadata);
-        });
-      });
-      
-      const videoStream = metadata.streams.find(stream => stream.codec_type === 'video');
-      if (videoStream) {
-        resolution = `${videoStream.width}x${videoStream.height}`;
-      }
-      
-      if (metadata.format && metadata.format.bit_rate) {
-        bitrate = Math.round(parseInt(metadata.format.bit_rate) / 1000);
-      }
+      meta = await extractVideoMetadata(result.localFilePath, 30000);
     } catch (probeError) {
       console.log('ffprobe error (non-fatal):', probeError.message);
     }
@@ -2807,10 +3002,14 @@ async function processGoogleDriveImport(jobId, fileId, userId, folderId = null) 
       filepath: `/uploads/videos/${result.filename}`,
       thumbnail_path: thumbnailRelativePath,
       file_size: result.fileSize,
-      duration: videoInfo.duration || 0,
+      duration: videoInfo.duration || meta.duration || 0,
       format: format,
-      resolution: resolution,
-      bitrate: bitrate,
+      resolution: meta.resolution || '',
+      bitrate: meta.bitrate,
+      fps: meta.fps,
+      video_codec: meta.video_codec,
+      audio_codec: meta.audio_codec,
+      pix_fmt: meta.pix_fmt,
       user_id: userId,
       folder_id: folderId
     };
@@ -2881,8 +3080,7 @@ app.post('/api/videos/import-mediafire', isAuthenticated, [
 
 async function processMediafireImport(jobId, fileKey, userId, folderId = null) {
   const { downloadFile } = require('./utils/mediafireService');
-  const { getVideoInfo, generateThumbnail } = require('./utils/videoProcessor');
-  const ffmpeg = require('fluent-ffmpeg');
+  const { getVideoInfo, extractVideoMetadata, generateThumbnail } = require('./utils/videoProcessor');
   
   importJobs[jobId] = {
     status: 'downloading',
@@ -2906,25 +3104,7 @@ async function processMediafireImport(jobId, fileKey, userId, folderId = null) {
     };
     
     const videoInfo = await getVideoInfo(result.localFilePath);
-    
-    const metadata = await new Promise((resolve, reject) => {
-      ffmpeg.ffprobe(result.localFilePath, (err, metadata) => {
-        if (err) return reject(err);
-        resolve(metadata);
-      });
-    });
-    
-    let resolution = '';
-    let bitrate = null;
-    
-    const videoStream = metadata.streams.find(stream => stream.codec_type === 'video');
-    if (videoStream) {
-      resolution = `${videoStream.width}x${videoStream.height}`;
-    }
-    
-    if (metadata.format && metadata.format.bit_rate) {
-      bitrate = Math.round(parseInt(metadata.format.bit_rate) / 1000);
-    }
+    const meta = await extractVideoMetadata(result.localFilePath).catch(() => ({}));
     
     const thumbnailBaseName = path.basename(result.filename, path.extname(result.filename));
     const thumbnailName = thumbnailBaseName + '.jpg';
@@ -2942,8 +3122,12 @@ async function processMediafireImport(jobId, fileKey, userId, folderId = null) {
       file_size: result.fileSize,
       duration: videoInfo.duration,
       format: format,
-      resolution: resolution,
-      bitrate: bitrate,
+      resolution: meta.resolution || '',
+      bitrate: meta.bitrate || null,
+      fps: meta.fps || null,
+      video_codec: meta.video_codec || null,
+      audio_codec: meta.audio_codec || null,
+      pix_fmt: meta.pix_fmt || null,
       user_id: userId,
       folder_id: folderId
     };
@@ -3010,8 +3194,7 @@ app.post('/api/videos/import-dropbox', isAuthenticated, [
 
 async function processDropboxImport(jobId, dropboxUrl, userId, folderId = null) {
   const { downloadFile } = require('./utils/dropboxService');
-  const { getVideoInfo, generateThumbnail } = require('./utils/videoProcessor');
-  const ffmpeg = require('fluent-ffmpeg');
+  const { getVideoInfo, extractVideoMetadata, generateThumbnail } = require('./utils/videoProcessor');
   
   importJobs[jobId] = {
     status: 'downloading',
@@ -3035,25 +3218,7 @@ async function processDropboxImport(jobId, dropboxUrl, userId, folderId = null) 
     };
     
     const videoInfo = await getVideoInfo(result.localFilePath);
-    
-    const metadata = await new Promise((resolve, reject) => {
-      ffmpeg.ffprobe(result.localFilePath, (err, metadata) => {
-        if (err) return reject(err);
-        resolve(metadata);
-      });
-    });
-    
-    let resolution = '';
-    let bitrate = null;
-    
-    const videoStream = metadata.streams.find(stream => stream.codec_type === 'video');
-    if (videoStream) {
-      resolution = `${videoStream.width}x${videoStream.height}`;
-    }
-    
-    if (metadata.format && metadata.format.bit_rate) {
-      bitrate = Math.round(parseInt(metadata.format.bit_rate) / 1000);
-    }
+    const meta = await extractVideoMetadata(result.localFilePath).catch(() => ({}));
     
     const thumbnailBaseName = path.basename(result.filename, path.extname(result.filename));
     const thumbnailName = thumbnailBaseName + '.jpg';
@@ -3071,8 +3236,12 @@ async function processDropboxImport(jobId, dropboxUrl, userId, folderId = null) 
       file_size: result.fileSize,
       duration: videoInfo.duration,
       format: format,
-      resolution: resolution,
-      bitrate: bitrate,
+      resolution: meta.resolution || '',
+      bitrate: meta.bitrate || null,
+      fps: meta.fps || null,
+      video_codec: meta.video_codec || null,
+      audio_codec: meta.audio_codec || null,
+      pix_fmt: meta.pix_fmt || null,
       user_id: userId,
       folder_id: folderId
     };
@@ -3139,8 +3308,7 @@ app.post('/api/videos/import-mega', isAuthenticated, [
 
 async function processMegaImport(jobId, megaUrl, userId, folderId = null) {
   const { downloadFile } = require('./utils/megaService');
-  const { getVideoInfo, generateThumbnail } = require('./utils/videoProcessor');
-  const ffmpeg = require('fluent-ffmpeg');
+  const { getVideoInfo, extractVideoMetadata, generateThumbnail } = require('./utils/videoProcessor');
   
   importJobs[jobId] = {
     status: 'downloading',
@@ -3164,25 +3332,7 @@ async function processMegaImport(jobId, megaUrl, userId, folderId = null) {
     };
     
     const videoInfo = await getVideoInfo(result.localFilePath);
-    
-    const metadata = await new Promise((resolve, reject) => {
-      ffmpeg.ffprobe(result.localFilePath, (err, metadata) => {
-        if (err) return reject(err);
-        resolve(metadata);
-      });
-    });
-    
-    let resolution = '';
-    let bitrate = null;
-    
-    const videoStream = metadata.streams.find(stream => stream.codec_type === 'video');
-    if (videoStream) {
-      resolution = `${videoStream.width}x${videoStream.height}`;
-    }
-    
-    if (metadata.format && metadata.format.bit_rate) {
-      bitrate = Math.round(parseInt(metadata.format.bit_rate) / 1000);
-    }
+    const meta = await extractVideoMetadata(result.localFilePath).catch(() => ({}));
     
     const thumbnailBaseName = path.basename(result.filename, path.extname(result.filename));
     const thumbnailName = thumbnailBaseName + '.jpg';
@@ -3200,8 +3350,12 @@ async function processMegaImport(jobId, megaUrl, userId, folderId = null) {
       file_size: result.fileSize,
       duration: videoInfo.duration,
       format: format,
-      resolution: resolution,
-      bitrate: bitrate,
+      resolution: meta.resolution || '',
+      bitrate: meta.bitrate || null,
+      fps: meta.fps || null,
+      video_codec: meta.video_codec || null,
+      audio_codec: meta.audio_codec || null,
+      pix_fmt: meta.pix_fmt || null,
       user_id: userId,
       folder_id: folderId
     };
@@ -3249,6 +3403,11 @@ app.get('/api/stream/videos', isAuthenticated, async (req, res) => {
         name: video.title,
         thumbnail: video.thumbnail_path,
         resolution: video.resolution || '1280x720',
+        bitrate: video.bitrate || null,
+        fps: video.fps || null,
+        video_codec: video.video_codec || null,
+        audio_codec: video.audio_codec || null,
+        pix_fmt: video.pix_fmt || null,
         duration: formattedDuration,
         url: `/stream/${video.id}`,
         type: 'video'
@@ -3280,6 +3439,11 @@ app.get('/api/stream/content', isAuthenticated, async (req, res) => {
         name: video.title,
         thumbnail: video.thumbnail_path,
         resolution: video.resolution || '1280x720',
+        bitrate: video.bitrate || null,
+        fps: video.fps || null,
+        video_codec: video.video_codec || null,
+        audio_codec: video.audio_codec || null,
+        pix_fmt: video.pix_fmt || null,
         duration: formattedDuration,
         url: `/stream/${video.id}`,
         type: 'video'
@@ -3377,9 +3541,9 @@ app.post('/api/streams', isAuthenticated, [
       stream_key: req.body.streamKey,
       platform,
       platform_icon,
-      bitrate: parseInt(req.body.bitrate) || 2500,
-      resolution: req.body.resolution || '1280x720',
-      fps: parseInt(req.body.fps) || 30,
+      bitrate: sanitizeBitrate(req.body.bitrate, 2500),
+      resolution: sanitizeResolution(req.body.resolution, '1280x720'),
+      fps: sanitizeFps(req.body.fps, 30),
       orientation: req.body.orientation || 'horizontal',
       loop_video: req.body.loopVideo === 'true' || req.body.loopVideo === true,
       use_advanced_settings: req.body.useAdvancedSettings === 'true' || req.body.useAdvancedSettings === true,
@@ -3485,6 +3649,8 @@ app.post('/api/streams/youtube', isAuthenticated, uploadThumbnail.single('thumbn
       }
     }
     
+    const mediaRecord = await Video.findById(videoId);
+
     const streamData = {
       title: title,
       video_id: videoId,
@@ -3492,9 +3658,9 @@ app.post('/api/streams/youtube', isAuthenticated, uploadThumbnail.single('thumbn
       stream_key: '',
       platform: 'YouTube',
       platform_icon: 'ti-brand-youtube',
-      bitrate: 4000,
-      resolution: '1920x1080',
-      fps: 30,
+      bitrate: sanitizeBitrate(mediaRecord && mediaRecord.bitrate, 4000),
+      resolution: sanitizeResolution(mediaRecord && mediaRecord.resolution, '1920x1080'),
+      fps: sanitizeFps(mediaRecord && mediaRecord.fps, 30),
       orientation: 'horizontal',
       loop_video: loopVideo === 'true' || loopVideo === true,
       use_advanced_settings: false,
@@ -3546,6 +3712,31 @@ app.post('/api/streams/youtube', isAuthenticated, uploadThumbnail.single('thumbn
   }
 });
 
+app.get('/api/streams/check-key', isAuthenticated, async (req, res) => {
+  try {
+    const streamKey = req.query.key;
+    const excludeId = req.query.excludeId || null;
+    if (!streamKey) {
+      return res.status(400).json({
+        success: false,
+        error: 'Stream key is required'
+      });
+    }
+    const isInUse = await Stream.isStreamKeyInUse(streamKey, req.session.userId, excludeId);
+    res.json({
+      success: true,
+      isInUse: isInUse,
+      message: isInUse ? 'Stream key is already in use' : 'Stream key is available'
+    });
+  } catch (error) {
+    console.error('Error checking stream key:', error);
+    res.status(500).json({
+      success: false,
+      error: 'Failed to check stream key'
+    });
+  }
+});
+
 app.get('/api/streams/:id', isAuthenticated, async (req, res) => {
   try {
     const stream = await Stream.getStreamWithVideo(req.params.id);
@@ -3559,31 +3750,58 @@ app.get('/api/streams/:id', isAuthenticated, async (req, res) => {
     if (stream.youtube_broadcast_id) {
       try {
         const user = await User.findById(req.session.userId);
-        if (user.youtube_access_token && user.youtube_client_id && user.youtube_client_secret) {
-          const clientSecret = decrypt(user.youtube_client_secret);
-          const accessToken = decrypt(user.youtube_access_token);
-          const refreshToken = decrypt(user.youtube_refresh_token);
-          
-          const protocol = req.headers['x-forwarded-proto'] || req.protocol;
-          const host = req.headers['x-forwarded-host'] || req.get('host');
-          const redirectUri = `${protocol}://${host}/auth/youtube/callback`;
-          
-          const oauth2Client = getYouTubeOAuth2Client(user.youtube_client_id, clientSecret, redirectUri);
-          oauth2Client.setCredentials({
-            access_token: accessToken,
-            refresh_token: refreshToken
-          });
-          
-          const youtube = google.youtube({ version: 'v3', auth: oauth2Client });
-          
-          const videoResponse = await youtube.videos.list({
-            part: 'snippet',
-            id: stream.youtube_broadcast_id
-          });
-          
-          if (videoResponse.data.items && videoResponse.data.items.length > 0) {
-            const thumbnails = videoResponse.data.items[0].snippet.thumbnails;
-            stream.youtube_thumbnail = thumbnails.maxres?.url || thumbnails.high?.url || thumbnails.medium?.url || thumbnails.default?.url;
+        if (user && user.youtube_client_id && user.youtube_client_secret) {
+          const YoutubeChannel = require('./models/YoutubeChannel');
+          let selectedChannel = stream.youtube_channel_id
+            ? await YoutubeChannel.findById(stream.youtube_channel_id)
+            : null;
+          if (!selectedChannel) {
+            selectedChannel = await YoutubeChannel.findDefault(req.session.userId);
+          }
+          if (!selectedChannel) {
+            const channels = await YoutubeChannel.findAll(req.session.userId);
+            selectedChannel = channels[0];
+          }
+
+          if (selectedChannel && selectedChannel.access_token && selectedChannel.refresh_token) {
+            const clientSecret = decrypt(user.youtube_client_secret);
+            const accessToken = decrypt(selectedChannel.access_token);
+            const refreshToken = decrypt(selectedChannel.refresh_token);
+
+            const protocol = req.headers['x-forwarded-proto'] || req.protocol;
+            const host = req.headers['x-forwarded-host'] || req.get('host');
+            const redirectUri = `${protocol}://${host}/auth/youtube/callback`;
+
+            const oauth2Client = getYouTubeOAuth2Client(user.youtube_client_id, clientSecret, redirectUri);
+            oauth2Client.setCredentials({
+              access_token: accessToken,
+              refresh_token: refreshToken
+            });
+
+            oauth2Client.on('tokens', async (tokens) => {
+              try {
+                const tokenUpdates = {};
+                if (tokens.access_token) tokenUpdates.access_token = encrypt(tokens.access_token);
+                if (tokens.refresh_token) tokenUpdates.refresh_token = encrypt(tokens.refresh_token);
+                if (Object.keys(tokenUpdates).length > 0) {
+                  await YoutubeChannel.update(selectedChannel.id, tokenUpdates);
+                }
+              } catch (tokenErr) {
+                console.error('Failed to save refreshed YouTube tokens:', tokenErr.message);
+              }
+            });
+
+            const youtube = google.youtube({ version: 'v3', auth: oauth2Client });
+
+            const videoResponse = await youtube.videos.list({
+              part: 'snippet',
+              id: stream.youtube_broadcast_id
+            });
+
+            if (videoResponse.data.items && videoResponse.data.items.length > 0) {
+              const thumbnails = videoResponse.data.items[0].snippet.thumbnails;
+              stream.youtube_thumbnail = thumbnails.maxres?.url || thumbnails.high?.url || thumbnails.medium?.url || thumbnails.default?.url;
+            }
           }
         }
       } catch (ytError) {
@@ -3818,9 +4036,9 @@ app.put('/api/streams/:id', isAuthenticated, uploadThumbnail.single('thumbnail')
     }
     
     if (req.body.streamKey) updateData.stream_key = req.body.streamKey;
-    if (req.body.bitrate) updateData.bitrate = parseInt(req.body.bitrate);
-    if (req.body.resolution) updateData.resolution = req.body.resolution;
-    if (req.body.fps) updateData.fps = parseInt(req.body.fps);
+    if (req.body.bitrate) updateData.bitrate = sanitizeBitrate(req.body.bitrate, stream.bitrate || 2500);
+    if (req.body.resolution) updateData.resolution = sanitizeResolution(req.body.resolution, stream.resolution || '1280x720');
+    if (req.body.fps) updateData.fps = sanitizeFps(req.body.fps, stream.fps || 30);
     if (req.body.orientation) updateData.orientation = req.body.orientation;
     if (req.body.loopVideo !== undefined) {
       updateData.loop_video = req.body.loopVideo === 'true' || req.body.loopVideo === true;
@@ -3895,6 +4113,9 @@ app.delete('/api/streams/:id', isAuthenticated, async (req, res) => {
     }
     if (stream.user_id !== req.session.userId) {
       return res.status(403).json({ success: false, error: 'Not authorized to delete this stream' });
+    }
+    if (stream.status === 'live' || streamingService.isStreamActive(stream.id)) {
+      await streamingService.stopStream(stream.id);
     }
     await Stream.delete(req.params.id, req.session.userId);
     res.json({ success: true, message: 'Stream deleted successfully' });
@@ -3992,30 +4213,6 @@ app.post('/api/streams/:id/status', isAuthenticated, [
   } catch (error) {
     console.error('Error updating stream status:', error);
     res.status(500).json({ success: false, error: 'Failed to update stream status' });
-  }
-});
-app.get('/api/streams/check-key', isAuthenticated, async (req, res) => {
-  try {
-    const streamKey = req.query.key;
-    const excludeId = req.query.excludeId || null;
-    if (!streamKey) {
-      return res.status(400).json({
-        success: false,
-        error: 'Stream key is required'
-      });
-    }
-    const isInUse = await Stream.isStreamKeyInUse(streamKey, req.session.userId, excludeId);
-    res.json({
-      success: true,
-      isInUse: isInUse,
-      message: isInUse ? 'Stream key is already in use' : 'Stream key is available'
-    });
-  } catch (error) {
-    console.error('Error checking stream key:', error);
-    res.status(500).json({
-      success: false,
-      error: 'Failed to check stream key'
-    });
   }
 });
 app.get('/api/streams/:id/logs', isAuthenticated, async (req, res) => {
@@ -4605,7 +4802,8 @@ app.post('/api/rotations/:id/stop', isAuthenticated, async (req, res) => {
   }
 });
 
-const server = app.listen(port, '0.0.0.0', async () => {
+const host = process.env.HOST || '0.0.0.0';
+const server = app.listen(port, host, async () => {
   try {
     await initializeDatabase();
   } catch (error) {
@@ -4646,40 +4844,51 @@ server.timeout = 30 * 60 * 1000;
 server.keepAliveTimeout = 30 * 60 * 1000;
 server.headersTimeout = 30 * 60 * 1000;
 
-process.on('SIGTERM', async () => {
+let isShuttingDown = false;
+
+async function shutdownApp(exitCode = 0) {
+  if (isShuttingDown) {
+    return;
+  }
+  isShuttingDown = true;
+
+  const fallbackTimer = setTimeout(() => {
+    console.error('Forced exit after shutdown timeout');
+    process.exit(exitCode);
+  }, 10000);
+  if (typeof fallbackTimer.unref === 'function') {
+    fallbackTimer.unref();
+  }
+
+  try {
+    schedulerService.shutdown();
+    await rotationService.shutdown();
+    await streamingService.gracefulShutdown();
+  } catch (err) {
+    console.error('Error during service shutdown:', err);
+  }
+
+  server.close(() => {
+    console.log('Server closed');
+    process.exit(exitCode);
+  });
+}
+
+process.on('SIGTERM', () => {
   console.log('SIGTERM received, shutting down gracefully...');
-  schedulerService.shutdown();
-  await streamingService.gracefulShutdown();
-  rotationService.shutdown();
-  server.close(() => {
-    console.log('Server closed');
-    process.exit(0);
-  });
+  shutdownApp(0);
 });
 
-process.on('SIGINT', async () => {
+process.on('SIGINT', () => {
   console.log('SIGINT received, shutting down gracefully...');
-  schedulerService.shutdown();
-  await streamingService.gracefulShutdown();
-  rotationService.shutdown();
-  server.close(() => {
-    console.log('Server closed');
-    process.exit(0);
-  });
+  shutdownApp(0);
 });
 
-process.on('uncaughtException', async (error) => {
+process.on('uncaughtException', (error) => {
   console.error('Uncaught Exception:', error);
-  schedulerService.shutdown();
-  await streamingService.gracefulShutdown();
-  rotationService.shutdown();
-  process.exit(1);
+  shutdownApp(1);
 });
 
-process.on('unhandledRejection', async (reason, promise) => {
+process.on('unhandledRejection', (reason, promise) => {
   console.error('Unhandled Rejection at:', promise, 'reason:', reason);
-  schedulerService.shutdown();
-  await streamingService.gracefulShutdown();
-  rotationService.shutdown();
-  process.exit(1);
 });

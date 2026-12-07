@@ -250,9 +250,9 @@ async function createYouTubeBroadcast(streamId, baseUrl) {
         title: `${stream.title} - Stream`
       },
       cdn: {
-        frameRate: '30fps',
+        frameRate: 'variable',
         ingestionType: 'rtmp',
-        resolution: '1080p'
+        resolution: 'variable'
       },
       contentDetails: {
         isReusable: false

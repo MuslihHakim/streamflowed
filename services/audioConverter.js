@@ -1,11 +1,9 @@
 const ffmpeg = require('fluent-ffmpeg');
-const ffmpegPath = require('@ffmpeg-installer/ffmpeg').path;
-const ffprobePath = require('@ffprobe-installer/ffprobe').path;
 const path = require('path');
 const fs = require('fs-extra');
+const { configureFluentFfmpeg } = require('../utils/ffmpegPaths');
 
-ffmpeg.setFfmpegPath(ffmpegPath);
-ffmpeg.setFfprobePath(ffprobePath);
+configureFluentFfmpeg(ffmpeg);
 
 const getAudioInfo = (filepath) => {
   return new Promise((resolve, reject) => {

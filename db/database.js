@@ -12,10 +12,14 @@ const db = new sqlite3.Database(dbPath, (err) => {
     console.error('Error connecting to database:', err.message);
   }
 });
+db.configure('busyTimeout', 10000);
 
 function createTables() {
   return new Promise((resolve, reject) => {
     db.serialize(() => {
+      db.run('PRAGMA journal_mode = WAL');
+      db.run('PRAGMA synchronous = NORMAL');
+      db.run('PRAGMA foreign_keys = ON');
       db.run(`CREATE TABLE IF NOT EXISTS users (
         id TEXT PRIMARY KEY,
         username TEXT UNIQUE NOT NULL,
@@ -343,6 +347,18 @@ function createTables() {
       db.run(`ALTER TABLE videos ADD COLUMN audio_codec TEXT`, (err) => {
         if (err && !err.message.includes('duplicate column name')) {
           console.error('Error adding audio_codec column to videos:', err.message);
+        }
+      });
+
+      db.run(`ALTER TABLE videos ADD COLUMN video_codec TEXT`, (err) => {
+        if (err && !err.message.includes('duplicate column name')) {
+          console.error('Error adding video_codec column to videos:', err.message);
+        }
+      });
+
+      db.run(`ALTER TABLE videos ADD COLUMN pix_fmt TEXT`, (err) => {
+        if (err && !err.message.includes('duplicate column name')) {
+          console.error('Error adding pix_fmt column to videos:', err.message);
         }
       });
 

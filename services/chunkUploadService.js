@@ -1,6 +1,7 @@
 const fs = require('fs-extra');
 const path = require('path');
 const crypto = require('crypto');
+const { once } = require('events');
 
 const CHUNK_SIZE = 50 * 1024 * 1024;
 const TEMP_DIR = path.join(__dirname, '../public/uploads/temp');
@@ -11,15 +12,30 @@ fs.ensureDirSync(TEMP_DIR);
 fs.ensureDirSync(INFO_DIR);
 fs.ensureDirSync(VIDEOS_DIR);
 
+function isValidUploadId(uploadId) {
+  return typeof uploadId === 'string' && /^[a-f0-9]{32}$/i.test(uploadId);
+}
+
+function assertValidUploadId(uploadId) {
+  if (!isValidUploadId(uploadId)) {
+    throw new Error('Invalid upload ID');
+  }
+}
+
 function generateFileHash(filename, fileSize, userId) {
   return crypto.createHash('md5').update(`${filename}-${fileSize}-${userId}`).digest('hex');
 }
 
 function getInfoPath(uploadId) {
+  assertValidUploadId(uploadId);
   return path.join(INFO_DIR, `${uploadId}.json`);
 }
 
 function getChunkPath(uploadId, chunkIndex) {
+  assertValidUploadId(uploadId);
+  if (!Number.isInteger(chunkIndex) || chunkIndex < 0) {
+    throw new Error('Invalid chunk index');
+  }
   return path.join(TEMP_DIR, `${uploadId}_chunk_${chunkIndex}`);
 }
 
@@ -62,6 +78,9 @@ async function initUpload(filename, fileSize, totalChunks, userId, options = {})
 }
 
 async function getUploadInfo(uploadId) {
+  if (!isValidUploadId(uploadId)) {
+    return null;
+  }
   const infoPath = getInfoPath(uploadId);
   if (await fs.pathExists(infoPath)) {
     return await fs.readJson(infoPath);
@@ -70,9 +89,13 @@ async function getUploadInfo(uploadId) {
 }
 
 async function saveChunk(uploadId, chunkIndex, chunkData) {
+  assertValidUploadId(uploadId);
   const info = await getUploadInfo(uploadId);
   if (!info) {
     throw new Error('Upload session not found');
+  }
+  if (!Number.isInteger(chunkIndex) || chunkIndex < 0 || chunkIndex >= info.totalChunks) {
+    throw new Error('Invalid chunk index');
   }
   if (info.uploadedChunks.includes(chunkIndex)) {
     return {
@@ -97,6 +120,7 @@ async function saveChunk(uploadId, chunkIndex, chunkData) {
 }
 
 async function pauseUpload(uploadId) {
+  assertValidUploadId(uploadId);
   const info = await getUploadInfo(uploadId);
   if (info) {
     info.status = 'paused';
@@ -106,6 +130,7 @@ async function pauseUpload(uploadId) {
 }
 
 async function mergeChunks(uploadId) {
+  assertValidUploadId(uploadId);
   const info = await getUploadInfo(uploadId);
   if (!info) {
     throw new Error('Upload session not found');
@@ -122,16 +147,38 @@ async function mergeChunks(uploadId) {
   const finalFilename = `${basename}-${timestamp}-${random}${ext}`;
   const finalPath = path.join(VIDEOS_DIR, finalFilename);
   const writeStream = fs.createWriteStream(finalPath);
-  for (let i = 0; i < info.totalChunks; i++) {
-    const chunkPath = getChunkPath(uploadId, i);
-    const chunkData = await fs.readFile(chunkPath);
-    writeStream.write(chunkData);
-  }
-  await new Promise((resolve, reject) => {
-    writeStream.on('finish', resolve);
-    writeStream.on('error', reject);
-    writeStream.end();
+  const streamErrorPromise = new Promise((_, reject) => {
+    writeStream.once('error', reject);
   });
+  streamErrorPromise.catch(() => {});
+
+  try {
+    for (let i = 0; i < info.totalChunks; i++) {
+      const chunkPath = getChunkPath(uploadId, i);
+      const readStream = fs.createReadStream(chunkPath);
+      try {
+        for await (const chunkData of readStream) {
+          if (!writeStream.write(chunkData)) {
+            await Promise.race([once(writeStream, 'drain'), streamErrorPromise]);
+          }
+        }
+      } catch (readErr) {
+        readStream.destroy();
+        throw readErr;
+      }
+    }
+
+    await new Promise((resolve, reject) => {
+      writeStream.once('finish', resolve);
+      writeStream.once('error', reject);
+      writeStream.end();
+    });
+  } catch (err) {
+    writeStream.destroy();
+    await fs.remove(finalPath).catch(() => {});
+    throw err;
+  }
+
   info.status = 'completed';
   info.finalFilename = finalFilename;
   await fs.writeJson(getInfoPath(uploadId), info);
@@ -145,6 +192,9 @@ async function mergeChunks(uploadId) {
 }
 
 async function cleanupUpload(uploadId) {
+  if (!isValidUploadId(uploadId)) {
+    return;
+  }
   const info = await getUploadInfo(uploadId);
   if (info) {
     for (let i = 0; i < info.totalChunks; i++) {
@@ -186,6 +236,7 @@ setInterval(() => {
 
 module.exports = {
   CHUNK_SIZE,
+  isValidUploadId,
   initUpload,
   getUploadInfo,
   saveChunk,

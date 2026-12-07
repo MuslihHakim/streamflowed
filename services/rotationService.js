@@ -3,7 +3,7 @@ const Stream = require('../models/Stream');
 const User = require('../models/User');
 const streamingService = require('./streamingService');
 const { google } = require('googleapis');
-const { decrypt } = require('../utils/encryption');
+const { encrypt, decrypt } = require('../utils/encryption');
 const path = require('path');
 const fs = require('fs');
 const { syncBroadcastMonetization } = require('./youtubeService');
@@ -142,7 +142,8 @@ async function checkRotations() {
         for (const item of items) {
           const streamKey = `${rotation.id}_${item.id}`;
           if (activeRotationStreams.has(streamKey)) {
-            await stopRotationStream(rotation, item);
+            const info = activeRotationStreams.get(streamKey);
+            await stopRotationStream(rotation, item, info.streamId);
             activeRotationStreams.delete(streamKey);
             loggedAlreadyRunning.delete(streamKey);
           }
@@ -185,7 +186,8 @@ async function checkRotations() {
         if (currentItem) {
           const streamKey = `${rotation.id}_${currentItem.id}`;
           if (activeRotationStreams.has(streamKey)) {
-            await stopRotationStream(rotation, currentItem);
+            const info = activeRotationStreams.get(streamKey);
+            await stopRotationStream(rotation, currentItem, info.streamId);
             activeRotationStreams.delete(streamKey);
             loggedAlreadyRunning.delete(streamKey);
           }
@@ -222,6 +224,18 @@ async function checkRotations() {
         continue;
       }
 
+      if (activeRotationStreams.has(streamKey)) {
+        const info = activeRotationStreams.get(streamKey);
+        const stillLive = streamingService.isStreamActive(info.streamId) || streamingService.isStreamStarting(info.streamId);
+        if (!stillLive) {
+          const existingStream = info.streamId ? await Stream.findById(info.streamId) : null;
+          if (!existingStream || existingStream.status === 'offline') {
+            activeRotationStreams.delete(streamKey);
+            loggedAlreadyRunning.delete(streamKey);
+          }
+        }
+      }
+
       if (!activeRotationStreams.has(streamKey)) {
         console.log(`[RotationService] Starting rotation item ${currentIndex + 1}/${items.length}: ${currentItem.title}`);
         const result = await startRotationStream(rotation, currentItem);
@@ -230,7 +244,8 @@ async function checkRotations() {
           activeRotationStreams.set(streamKey, { 
             rotationId: rotation.id, 
             itemId: currentItem.id,
-            streamId: result.streamId 
+            streamId: result.streamId,
+            userId: rotation.user_id
           });
         } else if (result.code === 'UNSUPPORTED_COPY_MODE_MEDIA') {
           failedRotationStarts.delete(streamKey);
@@ -308,6 +323,19 @@ async function startRotationStream(rotation, item) {
       refresh_token: decrypt(selectedChannel.refresh_token)
     });
 
+    oauth2Client.on('tokens', async (tokens) => {
+      try {
+        const tokenUpdates = {};
+        if (tokens.access_token) tokenUpdates.access_token = encrypt(tokens.access_token);
+        if (tokens.refresh_token) tokenUpdates.refresh_token = encrypt(tokens.refresh_token);
+        if (Object.keys(tokenUpdates).length > 0) {
+          await YoutubeChannel.update(selectedChannel.id, tokenUpdates);
+        }
+      } catch (tokenErr) {
+        console.error('[RotationService] Failed to persist refreshed tokens:', tokenErr.message);
+      }
+    });
+
     const youtube = google.youtube({ version: 'v3', auth: oauth2Client });
 
     const scheduledStartTime = new Date().toISOString();
@@ -351,9 +379,9 @@ async function startRotationStream(rotation, item) {
           title: `Stream for ${item.title}`
         },
         cdn: {
-          frameRate: '30fps',
+          frameRate: 'variable',
           ingestionType: 'rtmp',
-          resolution: '1080p'
+          resolution: 'variable'
         }
       }
     });
@@ -447,22 +475,26 @@ async function startRotationStream(rotation, item) {
   }
 }
 
-async function stopRotationStream(rotation, item) {
+async function stopRotationStream(rotation, item, explicitStreamId = null) {
   try {
     const user = await User.findById(rotation.user_id);
     if (!user) return { success: false, error: 'User not found' };
 
-    let actualVideoId = item.video_id;
-    if (item.video_id && item.video_id.startsWith('playlist:')) {
-      actualVideoId = item.video_id.substring(9);
-    }
+    let rotationStream = explicitStreamId ? await Stream.findById(explicitStreamId) : null;
 
-    const streams = await Stream.findAll(rotation.user_id);
-    const rotationStream = streams.find(s => 
-      s.video_id === actualVideoId && 
-      s.title === item.title && 
-      s.status === 'live'
-    );
+    if (!rotationStream) {
+      let actualVideoId = item.video_id;
+      if (item.video_id && item.video_id.startsWith('playlist:')) {
+        actualVideoId = item.video_id.substring(9);
+      }
+
+      const streams = await Stream.findAll(rotation.user_id);
+      rotationStream = streams.find(s => 
+        s.video_id === actualVideoId && 
+        s.title === item.title && 
+        s.status === 'live'
+      );
+    }
 
     if (rotationStream) {
       await streamingService.stopStream(rotationStream.id);
@@ -495,6 +527,19 @@ async function stopRotationStream(rotation, item) {
             oauth2Client.setCredentials({
               access_token: decrypt(selectedChannel.access_token),
               refresh_token: decrypt(selectedChannel.refresh_token)
+            });
+
+            oauth2Client.on('tokens', async (tokens) => {
+              try {
+                const tokenUpdates = {};
+                if (tokens.access_token) tokenUpdates.access_token = encrypt(tokens.access_token);
+                if (tokens.refresh_token) tokenUpdates.refresh_token = encrypt(tokens.refresh_token);
+                if (Object.keys(tokenUpdates).length > 0) {
+                  await YoutubeChannel.update(selectedChannel.id, tokenUpdates);
+                }
+              } catch (tokenErr) {
+                console.error('[RotationService] Failed to persist refreshed tokens:', tokenErr.message);
+              }
             });
 
             const youtube = google.youtube({ version: 'v3', auth: oauth2Client });
@@ -569,7 +614,8 @@ async function pauseRotation(rotationId) {
     for (const item of rotation.items) {
       const streamKey = `${rotationId}_${item.id}`;
       if (activeRotationStreams.has(streamKey)) {
-        await stopRotationStream(rotation, item);
+        const info = activeRotationStreams.get(streamKey);
+        await stopRotationStream(rotation, item, info.streamId);
         activeRotationStreams.delete(streamKey);
         loggedAlreadyRunning.delete(streamKey);
       }
@@ -592,7 +638,8 @@ async function stopRotation(rotationId) {
     for (const item of rotation.items) {
       const streamKey = `${rotationId}_${item.id}`;
       if (activeRotationStreams.has(streamKey)) {
-        await stopRotationStream(rotation, item);
+        const info = activeRotationStreams.get(streamKey);
+        await stopRotationStream(rotation, item, info.streamId);
         activeRotationStreams.delete(streamKey);
         loggedAlreadyRunning.delete(streamKey);
       }
@@ -607,21 +654,30 @@ async function stopRotation(rotationId) {
   }
 }
 
-function shutdown() {
+async function shutdown() {
   console.log('[RotationService] Shutting down rotation service...');
   if (checkIntervalId) {
     clearInterval(checkIntervalId);
     checkIntervalId = null;
   }
-  
+
+  const stopPromises = [];
   for (const [streamKey, streamInfo] of activeRotationStreams) {
     console.log(`[RotationService] Stopping active rotation stream: ${streamKey}`);
-    stopRotationStream({ id: streamInfo.rotationId }, { id: streamInfo.itemId }).catch(err => {
-      console.error(`[RotationService] Error stopping stream ${streamKey} during shutdown:`, err);
-    });
+    stopPromises.push(
+      stopRotationStream(
+        { id: streamInfo.rotationId, user_id: streamInfo.userId },
+        { id: streamInfo.itemId },
+        streamInfo.streamId
+      ).catch(err => {
+        console.error(`[RotationService] Error stopping stream ${streamKey} during shutdown:`, err);
+      })
+    );
   }
+  await Promise.allSettled(stopPromises);
   activeRotationStreams.clear();
   failedRotationStarts.clear();
+  loggedAlreadyRunning.clear();
 }
 
 module.exports = {

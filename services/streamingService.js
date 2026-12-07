@@ -1,27 +1,12 @@
 const { spawn } = require('child_process');
 const fs = require('fs');
 const path = require('path');
-const ffmpegInstaller = require('@ffmpeg-installer/ffmpeg');
-const ffprobeInstaller = require('@ffprobe-installer/ffprobe');
 const { v4: uuidv4 } = require('uuid');
 const { db } = require('../db/database');
 const Stream = require('../models/Stream');
 const Playlist = require('../models/Playlist');
 const Video = require('../models/Video');
-
-let ffmpegPath;
-if (fs.existsSync('/usr/bin/ffmpeg')) {
-  ffmpegPath = '/usr/bin/ffmpeg';
-} else {
-  ffmpegPath = ffmpegInstaller.path;
-}
-
-let ffprobePath;
-if (fs.existsSync('/usr/bin/ffprobe')) {
-  ffprobePath = '/usr/bin/ffprobe';
-} else {
-  ffprobePath = ffprobeInstaller.path;
-}
+const { ffmpegPath, ffprobePath, supportsEnhancedRtmpHevc } = require('../utils/ffmpegPaths');
 
 function shuffleArray(array) {
   const shuffled = [...array];
@@ -37,6 +22,7 @@ const streamLogs = new Map();
 const streamRetryCount = new Map();
 const manuallyStoppingStreams = new Set();
 const startingStreams = new Set();
+const restartingStreams = new Set();
 
 const MAX_LOG_LINES = 50;
 const MAX_RETRY_ATTEMPTS = 15;
@@ -44,9 +30,9 @@ const BASE_RETRY_DELAY = 2000;
 const MAX_RETRY_DELAY = 30000;
 const HEALTH_CHECK_INTERVAL = 30000;
 const SYNC_INTERVAL = 60000;
-const STREAM_START_TIMEOUT = 15000;
+const STREAM_START_TIMEOUT = Math.max(15000, parseInt(process.env.STREAM_START_TIMEOUT_MS, 10) || 45000);
+const RETRY_RESET_STABLE_MS = 2 * 60 * 1000;
 
-const YOUTUBE_COPY_ALLOWED_VIDEO_CODECS = new Set(['h264']);
 const YOUTUBE_COPY_ALLOWED_AUDIO_CODECS = new Set(['aac', 'mp3']);
 
 let schedulerService = null;
@@ -83,6 +69,7 @@ function cleanupStreamData(streamId) {
   streamRetryCount.delete(streamId);
   manuallyStoppingStreams.delete(streamId);
   startingStreams.delete(streamId);
+  restartingStreams.delete(streamId);
 }
 
 function getRetryDelay(retryCount) {
@@ -108,12 +95,29 @@ function isYouTubeDestination(stream) {
     return true;
   }
 
-  const rtmpUrl = (stream.rtmp_url || '').toLowerCase();
+  const rtmpUrl = ((stream && stream.rtmp_url) || '').toLowerCase();
   return rtmpUrl.includes('youtube.com');
 }
 
 function isProgressLogLine(line) {
   return line.includes('frame=') || line.includes('time=') || line.includes('speed=');
+}
+
+function extractProgressMarker(line) {
+  if (!line) {
+    return null;
+  }
+  const frameMatch = line.match(/frame=\s*(\d+)/i);
+  const timeMatch = line.match(/time=\s*([0-9:.+-]+|N\/A)/i);
+  if (!frameMatch && !timeMatch) {
+    return null;
+  }
+  const frame = frameMatch ? frameMatch[1] : '';
+  const time = timeMatch ? timeMatch[1] : '';
+  if (!frame && (!time || time === 'N/A')) {
+    return null;
+  }
+  return `${frame}|${time}`;
 }
 
 function buildMediaLabel(media, index, type) {
@@ -124,17 +128,100 @@ function buildMediaLabel(media, index, type) {
   return `${type} #${index + 1}`;
 }
 
-function isSupportedYouTubePixelFormat(pixFmt) {
+function getAllowedYouTubeCopyVideoCodecs(hevcSupported = supportsEnhancedRtmpHevc()) {
+  return new Set(hevcSupported ? ['h264', 'hevc'] : ['h264']);
+}
+
+function isSupportedYouTubePixelFormat(pixFmt, videoCodec = 'h264') {
   const normalized = (pixFmt || '').toLowerCase();
-  return normalized === 'yuv420p' || normalized === 'yuvj420p';
+  if (normalized === 'yuv420p' || normalized === 'yuvj420p') {
+    return true;
+  }
+  if ((videoCodec || '').toLowerCase() === 'hevc' && normalized === 'yuv420p10le') {
+    return true;
+  }
+  return false;
+}
+
+function parseResolution(resolution) {
+  const match = typeof resolution === 'string' && resolution.trim().match(/^(\d{2,4})x(\d{2,4})$/i);
+  if (!match) {
+    return { width: 1280, height: 720, label: '1280x720' };
+  }
+  const rawW = Math.min(7680, Math.max(16, parseInt(match[1], 10)));
+  const rawH = Math.min(7680, Math.max(16, parseInt(match[2], 10)));
+  const width = rawW - (rawW % 2);
+  const height = rawH - (rawH % 2);
+  return { width, height, label: `${width}x${height}` };
+}
+
+function computeH264Level(resolution, fps = 30) {
+  const { width, height } = parseResolution(resolution);
+  const parsedFps = Number(fps);
+  const effectiveFps = Number.isFinite(parsedFps) && parsedFps > 0
+    ? Math.min(60, Math.max(1, parsedFps))
+    : 30;
+  const mbFrame = Math.ceil(width / 16) * Math.ceil(height / 16);
+  const mbSec = mbFrame * effectiveFps;
+
+  if (mbFrame <= 8192 && mbSec <= 245760) return '4.1';
+  if (mbFrame <= 8704 && mbSec <= 522240) return '4.2';
+  if (mbFrame <= 22080 && mbSec <= 589824) return '5.0';
+  if (mbFrame <= 36864 && mbSec <= 983040) return '5.1';
+  return '5.2';
+}
+
+function buildTranscodeScaleFilter(resolution) {
+  const { width, height } = parseResolution(resolution);
+  return `scale=${width}:${height}:force_original_aspect_ratio=decrease,pad=${width}:${height}:(ow-iw)/2:(oh-ih)/2,setsar=1`;
+}
+
+function escapeConcatPath(filePath) {
+  return String(filePath).replace(/\\/g, '/').replace(/'/g, "'\\''");
+}
+
+function parseFrameRate(videoStream) {
+  if (!videoStream) {
+    return null;
+  }
+  const candidates = [videoStream.avg_frame_rate, videoStream.r_frame_rate];
+  for (const raw of candidates) {
+    if (!raw || typeof raw !== 'string') continue;
+    const trimmed = raw.trim();
+    if (!trimmed || trimmed === '0/0') continue;
+    if (trimmed.includes('/')) {
+      const [numStr, denStr] = trimmed.split('/');
+      const num = parseFloat(numStr);
+      const den = parseFloat(denStr);
+      if (Number.isFinite(num) && Number.isFinite(den) && den !== 0) {
+        const fps = num / den;
+        if (Number.isFinite(fps) && fps > 0) {
+          return fps;
+        }
+      }
+    } else {
+      const val = parseFloat(trimmed);
+      if (Number.isFinite(val) && val > 0) {
+        return val;
+      }
+    }
+  }
+  return null;
+}
+
+function isRtmpUrl(url) {
+  return /^rtmps?:\/\//i.test(String(url || '').trim());
+}
+
+function getRtmpOutputArgs(rtmpUrl) {
+  if (!isRtmpUrl(rtmpUrl)) {
+    return [];
+  }
+  return ['-rtmp_live', 'live', '-rw_timeout', '15000000'];
 }
 
 function getPrimaryStream(probeData, codecType) {
-  return (probeData.streams || []).find(stream => stream.codec_type === codecType) || null;
-}
-
-function getFrameRateLabel(videoStream) {
-  return videoStream && videoStream.avg_frame_rate ? videoStream.avg_frame_rate : 'unknown fps';
+  return (probeData && probeData.streams ? probeData.streams : []).find(stream => stream.codec_type === codecType) || null;
 }
 
 function buildCopyModeCompatibilityError(label, detail) {
@@ -218,26 +305,45 @@ function runFFprobe(filePath) {
   });
 }
 
-function validateYouTubeCopyVideoProbe(probeData, label) {
+async function probeMediaSafely(filePath) {
+  try {
+    return await runFFprobe(filePath);
+  } catch (error) {
+    return null;
+  }
+}
+
+function validateYouTubeCopyVideoProbe(probeData, label, options = {}) {
   const videoStream = getPrimaryStream(probeData, 'video');
   if (!videoStream) {
     return buildCopyModeCompatibilityError(label, 'video stream tidak ditemukan');
   }
 
+  const hevcSupported = options.hevcSupported !== undefined ? options.hevcSupported : supportsEnhancedRtmpHevc();
+  const allowedVideoCodecs = getAllowedYouTubeCopyVideoCodecs(hevcSupported);
   const videoCodec = (videoStream.codec_name || '').toLowerCase();
-  if (!YOUTUBE_COPY_ALLOWED_VIDEO_CODECS.has(videoCodec)) {
-    return buildCopyModeCompatibilityError(label, `codec video ${videoCodec || 'unknown'} tidak didukung`);
+  if (!allowedVideoCodecs.has(videoCodec)) {
+    return buildCopyModeCompatibilityError(
+      label,
+      `codec video ${videoCodec || 'unknown'} tidak didukung di copy mode (gunakan H.264${hevcSupported ? ' atau HEVC/H.265' : ''} atau aktifkan Advanced Settings — catatan: transcode 4K tanpa GPU berisiko CPU overload)`
+    );
   }
 
-  if (!isSupportedYouTubePixelFormat(videoStream.pix_fmt)) {
-    return buildCopyModeCompatibilityError(label, `pixel format ${videoStream.pix_fmt || 'unknown'} bukan 4:2:0 standar`);
+  if (!isSupportedYouTubePixelFormat(videoStream.pix_fmt, videoCodec)) {
+    return buildCopyModeCompatibilityError(
+      label,
+      `pixel format ${videoStream.pix_fmt || 'unknown'} tidak didukung (gunakan yuv420p${videoCodec === 'hevc' ? ' atau yuv420p10le' : ''})`
+    );
   }
 
   const audioStream = getPrimaryStream(probeData, 'audio');
   if (audioStream) {
     const audioCodec = (audioStream.codec_name || '').toLowerCase();
     if (!YOUTUBE_COPY_ALLOWED_AUDIO_CODECS.has(audioCodec)) {
-      return buildCopyModeCompatibilityError(label, `codec audio ${audioCodec || 'unknown'} tidak didukung`);
+      return buildCopyModeCompatibilityError(
+        label,
+        `codec audio ${audioCodec || 'unknown'} tidak didukung (gunakan AAC atau MP3, atau aktifkan Advanced Settings)`
+      );
     }
   }
 
@@ -258,7 +364,14 @@ function validateYouTubeCopyAudioProbe(probeData, label) {
   return null;
 }
 
-function validatePlaylistCopyConsistency(referenceStream, currentStream, label) {
+function validatePlaylistCopyConsistency(
+  referenceStream,
+  currentStream,
+  label,
+  referenceAudioStream = null,
+  currentAudioStream = null,
+  checkAudio = false
+) {
   const mismatches = [];
 
   if ((currentStream.codec_name || '').toLowerCase() !== (referenceStream.codec_name || '').toLowerCase()) {
@@ -273,8 +386,32 @@ function validatePlaylistCopyConsistency(referenceStream, currentStream, label) 
     mismatches.push('pixel format berbeda');
   }
 
-  if (getFrameRateLabel(currentStream) !== getFrameRateLabel(referenceStream)) {
+  const refFps = parseFrameRate(referenceStream);
+  const curFps = parseFrameRate(currentStream);
+  if (refFps !== null && curFps !== null) {
+    if (Math.abs(refFps - curFps) > 0.15) {
+      mismatches.push('frame rate berbeda');
+    }
+  } else if ((referenceStream.avg_frame_rate || referenceStream.r_frame_rate || null) !== (currentStream.avg_frame_rate || currentStream.r_frame_rate || null)) {
     mismatches.push('frame rate berbeda');
+  }
+
+  if (checkAudio) {
+    const hasRefAudio = Boolean(referenceAudioStream);
+    const hasCurAudio = Boolean(currentAudioStream);
+    if (hasRefAudio !== hasCurAudio) {
+      mismatches.push('ketersediaan audio berbeda');
+    } else if (hasRefAudio && hasCurAudio) {
+      const refCodec = (referenceAudioStream.codec_name || '').toLowerCase();
+      const curCodec = (currentAudioStream.codec_name || '').toLowerCase();
+      if (
+        refCodec !== curCodec ||
+        String(referenceAudioStream.sample_rate || '') !== String(currentAudioStream.sample_rate || '') ||
+        Number(referenceAudioStream.channels || 0) !== Number(currentAudioStream.channels || 0)
+      ) {
+        mismatches.push('parameter audio berbeda');
+      }
+    }
   }
 
   if (mismatches.length === 0) {
@@ -310,7 +447,9 @@ async function validateCopyModeCompatibilityForInput({
       throw new Error('Playlist is empty');
     }
 
+    const checkAudioConsistency = !playlist.audios || playlist.audios.length === 0;
     let referenceVideoStream = null;
+    let referenceAudioStream = null;
 
     for (let index = 0; index < playlist.videos.length; index++) {
       const video = playlist.videos[index];
@@ -323,10 +462,19 @@ async function validateCopyModeCompatibilityForInput({
       }
 
       const currentVideoStream = getPrimaryStream(probeData, 'video');
+      const currentAudioStream = getPrimaryStream(probeData, 'audio');
       if (!referenceVideoStream) {
         referenceVideoStream = currentVideoStream;
+        referenceAudioStream = currentAudioStream;
       } else {
-        const consistencyError = validatePlaylistCopyConsistency(referenceVideoStream, currentVideoStream, label);
+        const consistencyError = validatePlaylistCopyConsistency(
+          referenceVideoStream,
+          currentVideoStream,
+          label,
+          referenceAudioStream,
+          currentAudioStream,
+          checkAudioConsistency
+        );
         if (consistencyError) {
           throw createUnsupportedCopyModeError(consistencyError);
         }
@@ -372,6 +520,7 @@ function waitForStreamStartup(streamId, ffmpegProcess, startupState) {
       }
       settled = true;
       clearTimeout(timer);
+      startupState.started = true;
       resolve();
     };
 
@@ -392,9 +541,126 @@ function waitForStreamStartup(streamId, ffmpegProcess, startupState) {
     }, STREAM_START_TIMEOUT);
 
     startupState.resolve = finishResolve;
-
     startupState.reject = finishReject;
   });
+}
+
+function resolveEmbeddedAudioPlan(probeData, stream, isTranscode, audioBitrate = '128k') {
+  const audioStream = probeData ? getPrimaryStream(probeData, 'audio') : null;
+  const needsAudioTrack = isYouTubeDestination(stream);
+
+  if (probeData && !audioStream) {
+    if (needsAudioTrack) {
+      return {
+        extraInputs: ['-f', 'lavfi', '-i', 'anullsrc=channel_layout=stereo:sample_rate=48000'],
+        mapArgs: ['-map', '0:v:0', '-map', '1:a:0'],
+        audioArgs: ['-c:a', 'aac', '-b:a', isTranscode ? audioBitrate : '128k', '-ar', '48000', '-ac', '2'],
+        extraOutputFlags: stream.loop_video ? [] : ['-shortest']
+      };
+    }
+    return {
+      extraInputs: [],
+      mapArgs: [],
+      audioArgs: ['-an'],
+      extraOutputFlags: []
+    };
+  }
+
+  if (isTranscode) {
+    return {
+      extraInputs: [],
+      mapArgs: [],
+      audioArgs: ['-c:a', 'aac', '-b:a', audioBitrate, '-ar', '48000', '-ac', '2'],
+      extraOutputFlags: []
+    };
+  }
+
+  if (audioStream) {
+    const codec = (audioStream.codec_name || '').toLowerCase();
+    if (codec === 'aac') {
+      return {
+        extraInputs: [],
+        mapArgs: [],
+        audioArgs: ['-c:a', 'copy', '-bsf:a', 'aac_adtstoasc'],
+        extraOutputFlags: []
+      };
+    }
+    if (codec === 'mp3') {
+      return {
+        extraInputs: [],
+        mapArgs: [],
+        audioArgs: ['-c:a', 'copy'],
+        extraOutputFlags: []
+      };
+    }
+    return {
+      extraInputs: [],
+      mapArgs: [],
+      audioArgs: ['-c:a', 'aac', '-b:a', '192k', '-ar', '48000', '-ac', '2'],
+      extraOutputFlags: []
+    };
+  }
+
+  return {
+    extraInputs: [],
+    mapArgs: [],
+    audioArgs: ['-c:a', 'copy'],
+    extraOutputFlags: []
+  };
+}
+
+function resolveBackgroundAudioArgs(audioProbeResults, fallbackBitrate = '192k') {
+  const codecs = new Set();
+  for (const probeData of audioProbeResults) {
+    const audioStream = probeData ? getPrimaryStream(probeData, 'audio') : null;
+    if (audioStream && audioStream.codec_name) {
+      codecs.add(audioStream.codec_name.toLowerCase());
+    } else {
+      codecs.add('unknown');
+    }
+  }
+
+  if (codecs.size === 1 && codecs.has('aac')) {
+    return ['-c:a', 'copy', '-bsf:a', 'aac_adtstoasc'];
+  }
+  if (codecs.size === 1 && codecs.has('mp3')) {
+    return ['-c:a', 'copy'];
+  }
+  return ['-c:a', 'aac', '-b:a', fallbackBitrate, '-ar', '48000', '-ac', '2'];
+}
+
+function buildTranscodeVideoArgs(stream) {
+  const res = parseResolution(stream.resolution);
+  const rawBitrate = parseInt(stream.bitrate, 10);
+  const bitrate = Number.isFinite(rawBitrate) ? Math.min(60000, Math.max(500, rawBitrate)) : 2500;
+  const rawFps = parseInt(stream.fps, 10);
+  const fps = Number.isFinite(rawFps) ? Math.min(60, Math.max(1, rawFps)) : 30;
+  const maxDim = Math.max(res.width, res.height);
+  const preset = process.env.FFMPEG_TRANSCODE_PRESET || (maxDim >= 2160 ? 'ultrafast' : (maxDim >= 1440 ? 'superfast' : 'veryfast'));
+  const level = computeH264Level(res.label, fps);
+  const audioBitrate = maxDim >= 1440 ? '192k' : '128k';
+
+  return {
+    res,
+    audioBitrate,
+    videoArgs: [
+      '-c:v', 'libx264',
+      '-preset', preset,
+      '-tune', 'zerolatency',
+      '-threads', '0',
+      '-profile:v', 'high',
+      '-level', level,
+      '-b:v', `${bitrate}k`,
+      '-maxrate', `${Math.round(bitrate * 1.1)}k`,
+      '-bufsize', `${bitrate * 2}k`,
+      '-pix_fmt', 'yuv420p',
+      '-g', String(fps * 2),
+      '-keyint_min', String(fps),
+      '-sc_threshold', '0',
+      '-vf', buildTranscodeScaleFilter(res.label),
+      '-r', String(fps)
+    ]
+  };
 }
 
 async function buildFFmpegArgsForPlaylist(stream, playlist) {
@@ -410,7 +676,7 @@ async function buildFFmpegArgsForPlaylist(stream, playlist) {
     fs.mkdirSync(tempDir, { recursive: true });
   }
 
-  let videoPaths = [];
+  const videoPaths = [];
   const videos = playlist.is_shuffle ? shuffleArray(playlist.videos) : playlist.videos;
 
   for (const video of videos) {
@@ -424,77 +690,53 @@ async function buildFFmpegArgsForPlaylist(stream, playlist) {
 
   const concatFile = path.join(tempDir, `playlist_${stream.id}.txt`);
   let content = '';
-  const loopCount = stream.loop_video ? 10000 : 1;
-
-  for (let i = 0; i < loopCount; i++) {
-    for (const vp of videoPaths) {
-      content += `file '${vp.replace(/\\/g, '/')}'\n`;
-    }
+  for (const vp of videoPaths) {
+    content += `file '${escapeConcatPath(vp)}'\n`;
   }
   fs.writeFileSync(concatFile, content);
 
+  const loopValue = stream.loop_video ? '-1' : '0';
   const hasAudio = playlist.audios && playlist.audios.length > 0;
+  const rtmpOutputArgs = getRtmpOutputArgs(rtmpUrl);
 
   if (!hasAudio) {
-    if (!stream.use_advanced_settings) {
-      return [
-        '-nostdin',
-        '-loglevel', 'warning',
-        '-stats',
-        '-re',
-        '-fflags', '+genpts+igndts+discardcorrupt',
-        '-avoid_negative_ts', 'make_zero',
-        '-f', 'concat',
-        '-safe', '0',
-        '-i', concatFile,
-        '-c:v', 'copy',
-        '-c:a', 'copy',
-        '-bsf:a', 'aac_adtstoasc',
-        '-f', 'flv',
-        '-flvflags', 'no_duration_filesize',
-        rtmpUrl
-      ];
-    }
+    const firstVideoProbe = await probeMediaSafely(videoPaths[0]);
+    const isTranscode = Boolean(stream.use_advanced_settings);
+    const transcodeConfig = isTranscode ? buildTranscodeVideoArgs(stream) : null;
+    const audioPlan = resolveEmbeddedAudioPlan(
+      firstVideoProbe,
+      stream,
+      isTranscode,
+      transcodeConfig ? transcodeConfig.audioBitrate : '128k'
+    );
 
-    const resolution = stream.resolution || '1280x720';
-    const bitrate = stream.bitrate || 2500;
-    const fps = stream.fps || 30;
+    const videoArgs = isTranscode ? transcodeConfig.videoArgs : ['-c:v', 'copy'];
 
     return [
       '-nostdin',
       '-loglevel', 'warning',
       '-stats',
       '-re',
-      '-fflags', '+genpts+igndts+discardcorrupt',
+      '-fflags', '+genpts+discardcorrupt',
       '-avoid_negative_ts', 'make_zero',
+      '-stream_loop', loopValue,
       '-f', 'concat',
       '-safe', '0',
       '-i', concatFile,
-      '-c:v', 'libx264',
-      '-preset', 'veryfast',
-      '-tune', 'zerolatency',
-      '-profile:v', 'high',
-      '-level', '4.1',
-      '-b:v', `${bitrate}k`,
-      '-maxrate', `${Math.round(bitrate * 1.1)}k`,
-      '-bufsize', `${bitrate * 2}k`,
-      '-pix_fmt', 'yuv420p',
-      '-g', String(fps * 2),
-      '-keyint_min', String(fps),
-      '-sc_threshold', '0',
-      '-s', resolution,
-      '-r', String(fps),
-      '-c:a', 'aac',
-      '-b:a', '128k',
-      '-ar', '44100',
-      '-ac', '2',
+      ...audioPlan.extraInputs,
+      ...audioPlan.mapArgs,
+      ...videoArgs,
+      ...audioPlan.audioArgs,
+      ...audioPlan.extraOutputFlags,
+      '-max_muxing_queue_size', '4096',
       '-f', 'flv',
       '-flvflags', 'no_duration_filesize',
+      ...rtmpOutputArgs,
       rtmpUrl
     ];
   }
 
-  let audioPaths = [];
+  const audioPaths = [];
   const audios = playlist.is_shuffle ? shuffleArray(playlist.audios) : playlist.audios;
 
   for (const audio of audios) {
@@ -508,75 +750,46 @@ async function buildFFmpegArgsForPlaylist(stream, playlist) {
 
   const audioConcatFile = path.join(tempDir, `playlist_audio_${stream.id}.txt`);
   let audioContent = '';
-  for (let i = 0; i < 10000; i++) {
-    for (const ap of audioPaths) {
-      audioContent += `file '${ap.replace(/\\/g, '/')}'\n`;
-    }
+  for (const ap of audioPaths) {
+    audioContent += `file '${escapeConcatPath(ap)}'\n`;
   }
   fs.writeFileSync(audioConcatFile, audioContent);
 
-  if (!stream.use_advanced_settings) {
-    return [
-      '-nostdin',
-      '-loglevel', 'warning',
-      '-stats',
-      '-re',
-      '-fflags', '+genpts+igndts+discardcorrupt',
-      '-avoid_negative_ts', 'make_zero',
-      '-f', 'concat',
-      '-safe', '0',
-      '-i', concatFile,
-      '-re',
-      '-f', 'concat',
-      '-safe', '0',
-      '-i', audioConcatFile,
-      '-map', '0:v:0',
-      '-map', '1:a:0',
-      '-c:v', 'copy',
-      '-c:a', 'copy',
-      '-f', 'flv',
-      '-flvflags', 'no_duration_filesize',
-      rtmpUrl
-    ];
-  }
-
-  const resolution = stream.resolution || '1280x720';
-  const bitrate = stream.bitrate || 2500;
-  const fps = stream.fps || 30;
+  const audioProbeResults = await Promise.all(audioPaths.map(probeMediaSafely));
+  const isTranscode = Boolean(stream.use_advanced_settings);
+  const transcodeConfig = isTranscode ? buildTranscodeVideoArgs(stream) : null;
+  const bgAudioArgs = resolveBackgroundAudioArgs(
+    audioProbeResults,
+    transcodeConfig ? transcodeConfig.audioBitrate : '192k'
+  );
+  const videoArgs = isTranscode ? transcodeConfig.videoArgs : ['-c:v', 'copy'];
+  const shortestFlags = stream.loop_video ? [] : ['-shortest'];
 
   return [
     '-nostdin',
     '-loglevel', 'warning',
     '-stats',
     '-re',
-    '-fflags', '+genpts+igndts+discardcorrupt',
+    '-fflags', '+genpts+discardcorrupt',
     '-avoid_negative_ts', 'make_zero',
+    '-stream_loop', loopValue,
     '-f', 'concat',
     '-safe', '0',
     '-i', concatFile,
     '-re',
+    '-stream_loop', '-1',
     '-f', 'concat',
     '-safe', '0',
     '-i', audioConcatFile,
     '-map', '0:v:0',
     '-map', '1:a:0',
-    '-c:v', 'libx264',
-    '-preset', 'veryfast',
-    '-tune', 'zerolatency',
-    '-profile:v', 'high',
-    '-level', '4.1',
-    '-b:v', `${bitrate}k`,
-    '-maxrate', `${Math.round(bitrate * 1.1)}k`,
-    '-bufsize', `${bitrate * 2}k`,
-    '-pix_fmt', 'yuv420p',
-    '-g', String(fps * 2),
-    '-keyint_min', String(fps),
-    '-sc_threshold', '0',
-    '-s', resolution,
-    '-r', String(fps),
-    '-c:a', 'copy',
+    ...videoArgs,
+    ...bgAudioArgs,
+    ...shortestFlags,
+    '-max_muxing_queue_size', '4096',
     '-f', 'flv',
     '-flvflags', 'no_duration_filesize',
+    ...rtmpOutputArgs,
     rtmpUrl
   ];
 }
@@ -607,63 +820,40 @@ async function buildFFmpegArgs(stream) {
 
   const rtmpUrl = `${stream.rtmp_url.replace(/\/$/, '')}/${stream.stream_key}`;
   const loopValue = stream.loop_video ? '-1' : '0';
+  const rtmpOutputArgs = getRtmpOutputArgs(rtmpUrl);
+  const videoProbe = await probeMediaSafely(videoPath);
 
-  if (!stream.use_advanced_settings) {
-    return [
-      '-nostdin',
-      '-loglevel', 'warning',
-      '-stats',
-      '-re',
-      '-fflags', '+genpts+igndts+discardcorrupt',
-      '-avoid_negative_ts', 'make_zero',
-      '-stream_loop', loopValue,
-      '-i', videoPath,
-      '-c:v', 'copy',
-      '-c:a', 'copy',
-      '-bsf:a', 'aac_adtstoasc',
-      '-f', 'flv',
-      '-flvflags', 'no_duration_filesize',
-      rtmpUrl
-    ];
-  }
-
-  const resolution = stream.resolution || '1280x720';
-  const bitrate = stream.bitrate || 2500;
-  const fps = stream.fps || 30;
+  const isTranscode = Boolean(stream.use_advanced_settings);
+  const transcodeConfig = isTranscode ? buildTranscodeVideoArgs(stream) : null;
+  const audioPlan = resolveEmbeddedAudioPlan(
+    videoProbe,
+    stream,
+    isTranscode,
+    transcodeConfig ? transcodeConfig.audioBitrate : '128k'
+  );
+  const videoArgs = isTranscode ? transcodeConfig.videoArgs : ['-c:v', 'copy'];
 
   return [
     '-nostdin',
     '-loglevel', 'warning',
     '-stats',
     '-re',
-    '-fflags', '+genpts+igndts+discardcorrupt',
+    '-fflags', '+genpts+discardcorrupt',
     '-avoid_negative_ts', 'make_zero',
     '-stream_loop', loopValue,
     '-i', videoPath,
-    '-c:v', 'libx264',
-    '-preset', 'veryfast',
-    '-tune', 'zerolatency',
-    '-profile:v', 'high',
-    '-level', '4.1',
-    '-b:v', `${bitrate}k`,
-    '-maxrate', `${Math.round(bitrate * 1.1)}k`,
-    '-bufsize', `${bitrate * 2}k`,
-    '-pix_fmt', 'yuv420p',
-    '-g', String(fps * 2),
-    '-keyint_min', String(fps),
-    '-sc_threshold', '0',
-    '-s', resolution,
-    '-r', String(fps),
-    '-c:a', 'aac',
-    '-b:a', '128k',
-    '-ar', '44100',
-    '-ac', '2',
+    ...audioPlan.extraInputs,
+    ...audioPlan.mapArgs,
+    ...videoArgs,
+    ...audioPlan.audioArgs,
+    ...audioPlan.extraOutputFlags,
+    '-max_muxing_queue_size', '4096',
     '-f', 'flv',
     '-flvflags', 'no_duration_filesize',
+    ...rtmpOutputArgs,
     rtmpUrl
   ];
 }
-
 
 async function killFFmpegProcess(streamId, streamData) {
   return new Promise((resolve) => {
@@ -706,6 +896,69 @@ async function killFFmpegProcess(streamId, streamData) {
 
     setTimeout(cleanup, 5000);
   });
+}
+
+function scheduleRetry(streamId, baseUrl, userId) {
+  const retryCount = streamRetryCount.get(streamId) || 0;
+  if (retryCount >= MAX_RETRY_ATTEMPTS) {
+    addStreamLog(streamId, `Max retries (${MAX_RETRY_ATTEMPTS}) reached`);
+    Stream.updateStatus(streamId, 'offline', userId).catch(() => {});
+    if (schedulerService) {
+      schedulerService.handleStreamStopped(streamId);
+    }
+    cleanupTempFiles(streamId);
+    cleanupStreamData(streamId);
+    return;
+  }
+
+  streamRetryCount.set(streamId, retryCount + 1);
+  const delay = getRetryDelay(retryCount);
+  addStreamLog(streamId, `Retry #${retryCount + 1} in ${Math.round(delay / 1000)}s`);
+
+  setTimeout(async () => {
+    try {
+      if (manuallyStoppingStreams.has(streamId)) {
+        return;
+      }
+
+      const latestStream = await Stream.findById(streamId);
+      if (!latestStream || latestStream.status === 'offline') {
+        cleanupTempFiles(streamId);
+        cleanupStreamData(streamId);
+        return;
+      }
+
+      if (latestStream.end_time) {
+        const endTime = new Date(latestStream.end_time);
+        if (endTime.getTime() <= Date.now()) {
+          await Stream.updateStatus(streamId, 'offline', latestStream.user_id);
+          if (schedulerService) {
+            schedulerService.handleStreamStopped(streamId);
+          }
+          cleanupTempFiles(streamId);
+          cleanupStreamData(streamId);
+          return;
+        }
+      }
+
+      const result = await startStream(streamId, true, baseUrl);
+      if (!result.success) {
+        if (result.code === 'UNSUPPORTED_COPY_MODE_MEDIA') {
+          addStreamLog(streamId, `Stopping retries: ${result.error}`);
+          await Stream.updateStatus(streamId, 'offline', latestStream.user_id);
+          if (schedulerService) {
+            schedulerService.handleStreamStopped(streamId);
+          }
+          cleanupTempFiles(streamId);
+          cleanupStreamData(streamId);
+        } else {
+          scheduleRetry(streamId, baseUrl, latestStream.user_id);
+        }
+      }
+    } catch (e) {
+      scheduleRetry(streamId, baseUrl, userId);
+    }
+  }, delay);
 }
 
 async function startStream(streamId, isRetry = false, baseUrl = null) {
@@ -770,7 +1023,7 @@ async function startStream(streamId, isRetry = false, baseUrl = null) {
 
     const ffmpegArgs = await buildFFmpegArgs(stream);
 
-    addStreamLog(streamId, `Starting FFmpeg process`);
+    addStreamLog(streamId, 'Starting FFmpeg process');
 
     const ffmpegProcess = spawn(ffmpegPath, ffmpegArgs, {
       detached: false,
@@ -780,6 +1033,7 @@ async function startStream(streamId, isRetry = false, baseUrl = null) {
     const startupState = {
       lastLogLine: '',
       lastErrorLine: '',
+      started: false,
       resolve: null,
       reject: null
     };
@@ -793,54 +1047,78 @@ async function startStream(streamId, isRetry = false, baseUrl = null) {
       startTimeIso = new Date().toISOString();
     }
 
+    const nowMs = Date.now();
     activeStreams.set(streamId, {
       process: ffmpegProcess,
       userId: stream.user_id,
       startTime: startTimeIso,
       endTime: originalEndTime,
       pid: ffmpegProcess.pid,
-      lastActivity: Date.now()
+      startedAt: nowMs,
+      lastActivity: nowMs,
+      lastProgressMarker: null
     });
+
+    let stderrBuffer = '';
+
+    const handleStderrLine = (rawLine) => {
+      const line = rawLine.trim();
+      if (!line) {
+        return;
+      }
+
+      if (isProgressLogLine(line)) {
+        const marker = extractProgressMarker(line);
+        const streamData = activeStreams.get(streamId);
+        if (marker && (!streamData || marker !== streamData.lastProgressMarker)) {
+          if (streamData) {
+            streamData.lastProgressMarker = marker;
+            if ((streamRetryCount.get(streamId) || 0) > 0 && (Date.now() - streamData.startedAt) >= RETRY_RESET_STABLE_MS) {
+              streamRetryCount.set(streamId, 0);
+            }
+          }
+          updateStreamActivity(streamId);
+        }
+        if (startupState.resolve) {
+          startupState.resolve();
+        }
+        return;
+      }
+
+      addStreamLog(streamId, `[FFmpeg] ${line}`);
+
+      const relevantLog = getRelevantStartupLog(line);
+      if (relevantLog) {
+        startupState.lastLogLine = relevantLog;
+
+        if (/(error|failed|invalid|unsupported|broken pipe|connection.*refused|input\/output error|could not write header|i\/o error|timed out)/i.test(relevantLog)) {
+          startupState.lastErrorLine = relevantLog;
+        }
+      }
+    };
 
     ffmpegProcess.stdout.on('data', (data) => {
       const msg = data.toString().trim();
       if (msg) {
         addStreamLog(streamId, `[OUT] ${msg}`);
-        updateStreamActivity(streamId);
       }
     });
 
     ffmpegProcess.stderr.on('data', (data) => {
-      const lines = data.toString().split(/\r?\n|\r/g);
-      for (const rawLine of lines) {
-        const line = rawLine.trim();
-        if (!line) {
-          continue;
-        }
-
-        updateStreamActivity(streamId);
-
-        if (isProgressLogLine(line)) {
-          if (startupState.resolve) {
-            startupState.resolve();
-          }
-          continue;
-        }
-
-        addStreamLog(streamId, `[FFmpeg] ${line}`);
-
-        const relevantLog = getRelevantStartupLog(line);
-        if (relevantLog) {
-          startupState.lastLogLine = relevantLog;
-
-          if (/(error|failed|invalid|unsupported|broken pipe|connection.*refused|input\/output error|could not write header)/i.test(relevantLog)) {
-            startupState.lastErrorLine = relevantLog;
-          }
-        }
+      stderrBuffer += data.toString();
+      const parts = stderrBuffer.split(/\r?\n|\r/g);
+      stderrBuffer = parts.pop() || '';
+      for (const rawLine of parts) {
+        handleStderrLine(rawLine);
       }
     });
 
     ffmpegProcess.on('exit', async (code, signal) => {
+      if (stderrBuffer.trim()) {
+        handleStderrLine(stderrBuffer);
+        stderrBuffer = '';
+      }
+
       addStreamLog(streamId, `FFmpeg exited: code=${code}, signal=${signal}`);
 
       const wasActive = activeStreams.delete(streamId);
@@ -848,23 +1126,27 @@ async function startStream(streamId, isRetry = false, baseUrl = null) {
 
       if (isManualStop) {
         manuallyStoppingStreams.delete(streamId);
-        cleanupStreamData(streamId);
+        if (!restartingStreams.has(streamId)) {
+          cleanupStreamData(streamId);
+        }
         return;
       }
 
-      if (startupState.reject) {
-        startupState.reject(buildStartupFailureMessage(
-          startupState,
-          `FFmpeg exited with code=${code}, signal=${signal}`
-        ));
+      if (!startupState.started) {
+        if (startupState.reject) {
+          startupState.reject(buildStartupFailureMessage(
+            startupState,
+            `FFmpeg exited with code=${code}, signal=${signal}`
+          ));
+        }
+        return;
       }
 
       const currentStream = await Stream.findById(streamId);
 
       if (currentStream && currentStream.end_time) {
         const endTime = new Date(currentStream.end_time);
-        const now = new Date();
-        if (endTime.getTime() <= now.getTime()) {
+        if (endTime.getTime() <= Date.now()) {
           addStreamLog(streamId, 'Stream ended - scheduled end time reached');
           if (wasActive) {
             try {
@@ -874,6 +1156,7 @@ async function startStream(streamId, isRetry = false, baseUrl = null) {
               }
             } catch (e) { }
           }
+          cleanupTempFiles(streamId);
           cleanupStreamData(streamId);
           return;
         }
@@ -883,43 +1166,8 @@ async function startStream(streamId, isRetry = false, baseUrl = null) {
         (code !== 0 && code !== null) || (code === null && signal === null);
 
       if (shouldRetry && currentStream && currentStream.status !== 'offline') {
-        const retryCount = streamRetryCount.get(streamId) || 0;
-
-        if (retryCount < MAX_RETRY_ATTEMPTS) {
-          streamRetryCount.set(streamId, retryCount + 1);
-          const delay = getRetryDelay(retryCount);
-
-          addStreamLog(streamId, `Retry #${retryCount + 1} in ${Math.round(delay / 1000)}s`);
-
-          setTimeout(async () => {
-            try {
-              const latestStream = await Stream.findById(streamId);
-              if (latestStream && latestStream.status !== 'offline') {
-                if (latestStream.end_time) {
-                  const endTime = new Date(latestStream.end_time);
-                  const now = new Date();
-                  if (endTime.getTime() <= now.getTime()) {
-                    await Stream.updateStatus(streamId, 'offline', latestStream.user_id);
-                    cleanupStreamData(streamId);
-                    return;
-                  }
-                }
-                const result = await startStream(streamId, true, baseUrl);
-                if (!result.success) {
-                  await Stream.updateStatus(streamId, 'offline', latestStream.user_id);
-                  cleanupStreamData(streamId);
-                }
-              } else {
-                cleanupStreamData(streamId);
-              }
-            } catch (e) {
-              cleanupStreamData(streamId);
-            }
-          }, delay);
-          return;
-        } else {
-          addStreamLog(streamId, `Max retries (${MAX_RETRY_ATTEMPTS}) reached`);
-        }
+        scheduleRetry(streamId, baseUrl, currentStream.user_id);
+        return;
       }
 
       if (wasActive && currentStream) {
@@ -929,6 +1177,7 @@ async function startStream(streamId, isRetry = false, baseUrl = null) {
             schedulerService.handleStreamStopped(streamId);
           }
         } catch (e) { }
+        cleanupTempFiles(streamId);
         cleanupStreamData(streamId);
       }
     });
@@ -940,10 +1189,13 @@ async function startStream(streamId, isRetry = false, baseUrl = null) {
         startupState.reject(buildStartupFailureMessage(startupState, err.message));
       }
       activeStreams.delete(streamId);
-      try {
-        await Stream.updateStatus(streamId, 'offline', stream.user_id);
-      } catch (e) { }
-      cleanupStreamData(streamId);
+      if (!isRetry) {
+        try {
+          await Stream.updateStatus(streamId, 'offline', stream.user_id);
+        } catch (e) { }
+        cleanupTempFiles(streamId);
+        cleanupStreamData(streamId);
+      }
     });
 
     try {
@@ -954,7 +1206,9 @@ async function startStream(streamId, isRetry = false, baseUrl = null) {
       manuallyStoppingStreams.delete(streamId);
       activeStreams.delete(streamId);
       cleanupTempFiles(streamId);
-      cleanupStreamData(streamId);
+      if (!isRetry) {
+        cleanupStreamData(streamId);
+      }
       throw startupError;
     }
 
@@ -975,6 +1229,9 @@ async function startStream(streamId, isRetry = false, baseUrl = null) {
     };
   } catch (error) {
     addStreamLog(streamId, `Start failed: ${error.message}`);
+    if (!isRetry) {
+      streamRetryCount.delete(streamId);
+    }
     return { success: false, error: error.message, code: error.code || null };
   } finally {
     startingStreams.delete(streamId);
@@ -999,6 +1256,7 @@ async function stopStream(streamId) {
         if (schedulerService) {
           schedulerService.handleStreamStopped(streamId);
         }
+        cleanupTempFiles(streamId);
         cleanupStreamData(streamId);
         return { success: true, message: 'Stream status fixed' };
       }
@@ -1088,12 +1346,15 @@ function getActiveStreamInfo(streamId) {
   };
 }
 
-
 async function syncStreamStatuses() {
   try {
     const liveStreams = await Stream.findAll(null, 'live');
 
     for (const stream of liveStreams) {
+      if (restartingStreams.has(stream.id) || startingStreams.has(stream.id)) {
+        continue;
+      }
+
       const isActive = activeStreams.has(stream.id);
 
       if (!isActive) {
@@ -1127,16 +1388,18 @@ async function syncStreamStatuses() {
           } catch (e) { }
         }
         activeStreams.delete(streamId);
+        cleanupTempFiles(streamId);
         cleanupStreamData(streamId);
         continue;
       }
 
-      if (stream.status !== 'live') {
+      if (stream.status !== 'live' && !startingStreams.has(streamId)) {
         await Stream.updateStatus(streamId, 'live', stream.user_id);
       }
 
       if (streamData.process && streamData.process.exitCode !== null) {
         activeStreams.delete(streamId);
+        cleanupTempFiles(streamId);
         await Stream.updateStatus(streamId, 'offline', stream.user_id);
         cleanupStreamData(streamId);
       }
@@ -1150,8 +1413,13 @@ async function healthCheckStreams() {
     const staleThreshold = 5 * 60 * 1000;
 
     for (const [streamId, streamData] of activeStreams) {
+      if (restartingStreams.has(streamId) || startingStreams.has(streamId)) {
+        continue;
+      }
+
       if (streamData.process && streamData.process.exitCode !== null) {
         activeStreams.delete(streamId);
+        cleanupTempFiles(streamId);
         const stream = await Stream.findById(streamId);
         if (stream && stream.status === 'live') {
           if (stream.end_time) {
@@ -1180,12 +1448,14 @@ async function healthCheckStreams() {
               await killFFmpegProcess(streamId, streamData);
               activeStreams.delete(streamId);
               manuallyStoppingStreams.delete(streamId);
+              cleanupTempFiles(streamId);
               await Stream.updateStatus(streamId, 'offline', stream.user_id);
               cleanupStreamData(streamId);
               continue;
             }
           }
 
+          restartingStreams.add(streamId);
           manuallyStoppingStreams.add(streamId);
           await killFFmpegProcess(streamId, streamData);
           activeStreams.delete(streamId);
@@ -1195,9 +1465,19 @@ async function healthCheckStreams() {
             try {
               const currentStream = await Stream.findById(streamId);
               if (currentStream && currentStream.status === 'live') {
-                await startStream(streamId, true);
+                const res = await startStream(streamId, true);
+                if (!res.success) {
+                  scheduleRetry(streamId, null, currentStream.user_id);
+                }
+              } else {
+                cleanupTempFiles(streamId);
+                cleanupStreamData(streamId);
               }
-            } catch (e) { }
+            } catch (e) {
+              scheduleRetry(streamId, null, stream.user_id);
+            } finally {
+              restartingStreams.delete(streamId);
+            }
           }, 3000);
         }
       }
@@ -1219,7 +1499,18 @@ async function saveStreamHistory(stream) {
       return false;
     }
 
-    const videoDetails = stream.video_id ? await Video.findById(stream.video_id) : null;
+    let videoTitle = null;
+    if (stream.video_id) {
+      const videoDetails = await Video.findById(stream.video_id);
+      if (videoDetails) {
+        videoTitle = videoDetails.title;
+      } else {
+        const playlistDetails = await Playlist.findById(stream.video_id);
+        if (playlistDetails) {
+          videoTitle = `[Playlist] ${playlistDetails.name}`;
+        }
+      }
+    }
 
     const historyData = {
       id: uuidv4(),
@@ -1228,7 +1519,7 @@ async function saveStreamHistory(stream) {
       platform: stream.platform || 'Custom',
       platform_icon: stream.platform_icon,
       video_id: stream.video_id,
-      video_title: videoDetails ? videoDetails.title : null,
+      video_title: videoTitle,
       resolution: stream.resolution,
       bitrate: stream.bitrate,
       fps: stream.fps,
@@ -1290,25 +1581,29 @@ async function gracefulShutdown() {
       }
 
       activeStreams.delete(streamId);
+      cleanupTempFiles(streamId);
       cleanupStreamData(streamId);
     } catch (e) { }
   }
 }
 
-process.on('SIGTERM', async () => {
-  await gracefulShutdown();
-  process.exit(0);
-});
-
-process.on('SIGINT', async () => {
-  await gracefulShutdown();
-  process.exit(0);
-});
-
 module.exports = {
   startStream,
   stopStream,
   validateCopyModeCompatibilityForInput,
+  validateYouTubeCopyVideoProbe,
+  validatePlaylistCopyConsistency,
+  computeH264Level,
+  parseResolution,
+  buildTranscodeScaleFilter,
+  escapeConcatPath,
+  parseFrameRate,
+  extractProgressMarker,
+  getAllowedYouTubeCopyVideoCodecs,
+  isSupportedYouTubePixelFormat,
+  getRtmpOutputArgs,
+  buildFFmpegArgs,
+  buildFFmpegArgsForPlaylist,
   isStreamActive,
   isStreamStarting,
   getActiveStreams,

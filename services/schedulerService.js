@@ -3,6 +3,7 @@ const Stream = require('../models/Stream');
 const scheduledTerminations = new Map();
 const SCHEDULE_CHECK_INTERVAL = 15000;
 const DURATION_CHECK_INTERVAL = 30000;
+const MAX_TIMEOUT_MS = 2147483647;
 
 let streamingService = null;
 let initialized = false;
@@ -107,6 +108,9 @@ function scheduleStreamTermination(streamId, durationMinutes, userId = null) {
   }
 
   const durationMs = Math.max(0, durationMinutes * 60 * 1000);
+  if (durationMs > MAX_TIMEOUT_MS) {
+    return;
+  }
   const targetEndTime = Date.now() + durationMs;
 
   const timeoutId = setTimeout(async () => {
@@ -129,6 +133,18 @@ function scheduleStreamTermination(streamId, durationMinutes, userId = null) {
     targetEndTime,
     userId
   });
+}
+
+function scheduleStreamTerminationByEndTime(streamId, endTimeIso, userId = null) {
+  if (!endTimeIso) {
+    return;
+  }
+  const endTime = new Date(endTimeIso);
+  if (Number.isNaN(endTime.getTime())) {
+    return;
+  }
+  const remainingMs = Math.max(0, endTime.getTime() - Date.now());
+  scheduleStreamTermination(streamId, remainingMs / 60000, userId);
 }
 
 function cancelStreamTermination(streamId) {
@@ -177,6 +193,7 @@ function shutdown() {
 module.exports = {
   init,
   scheduleStreamTermination,
+  scheduleStreamTerminationByEndTime,
   cancelStreamTermination,
   getScheduledTermination,
   handleStreamStopped,

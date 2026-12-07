@@ -170,7 +170,7 @@ function formatDuration(seconds) {
             </div>
           </div>
           <% } else { %>
-          <img src="<%= video.thumbnail_path %>" alt="<%= video.title %>" class="w-full h-full object-cover">
+          <img src="<%= video.thumbnail_path || '/images/default-video-thumbnail.svg' %>" alt="<%= video.title %>" class="w-full h-full object-cover" onerror="this.src='/images/default-video-thumbnail.svg'">
           <% } %>
           <div class="absolute inset-0 bg-black/40 opacity-0 group-hover:opacity-100 transition-opacity flex items-center justify-center">
             <div class="bg-primary/90 w-10 h-10 rounded-full flex items-center justify-center">
@@ -264,7 +264,7 @@ function formatDuration(seconds) {
                     <% if (isAudio) { %>
                     <i class="ti ti-music text-primary"></i>
                     <% } else { %>
-                    <img src="<%= video.thumbnail_path %>" alt="" class="w-full h-full object-cover">
+                    <img src="<%= video.thumbnail_path || '/images/default-video-thumbnail.svg' %>" alt="" class="w-full h-full object-cover" onerror="this.src='/images/default-video-thumbnail.svg'">
                     <% } %>
                   </div>
                   <div class="flex items-center gap-2">
@@ -350,9 +350,9 @@ function formatDuration(seconds) {
               </div>
               <label class="bg-primary hover:bg-blue-600 text-white px-4 py-2 rounded-lg transition-colors inline-block cursor-pointer">
                 <span>Select files</span>
-                <input type="file" name="media" accept="video/mp4,video/avi,video/quicktime" multiple class="hidden" id="mediaFileInput">
+                <input type="file" name="media" accept="video/mp4,video/avi,video/quicktime,video/x-matroska,.mkv" multiple class="hidden" id="mediaFileInput">
               </label>
-              <p id="dropzoneFormats" class="text-gray-500 text-xs">Supported formats: MP4, AVI, MOV (max 50GB)</p>
+              <p id="dropzoneFormats" class="text-gray-500 text-xs">Supported formats: MP4, AVI, MOV, MKV (max 50GB)</p>
             </div>
           </div>
           <div id="selectedFileInfo" class="hidden">
@@ -520,8 +520,8 @@ function switchUploadTab(type) {
     tabAudio.className = 'flex-1 py-2 px-4 rounded-lg bg-dark-700 text-gray-400 hover:text-white transition-colors';
     dropzoneIcon.className = 'ti ti-video text-2xl text-gray-400';
     dropzoneText.textContent = 'Drag and drop video files here';
-    dropzoneFormats.textContent = 'Supported formats: MP4, AVI, MOV (max 50GB)';
-    mediaFileInput.accept = 'video/mp4,video/avi,video/quicktime';
+    dropzoneFormats.textContent = 'Supported formats: MP4, AVI, MOV, MKV (max 50GB)';
+    mediaFileInput.accept = 'video/mp4,video/avi,video/quicktime,video/x-matroska,.mkv';
   } else {
     tabVideo.className = 'flex-1 py-2 px-4 rounded-lg bg-dark-700 text-gray-400 hover:text-white transition-colors';
     tabAudio.className = 'flex-1 py-2 px-4 rounded-lg bg-primary text-white transition-colors';
@@ -1109,8 +1109,8 @@ function isAudioFile(file) {
 }
 
 function isVideoFile(file) {
-  const videoTypes = ['video/mp4', 'video/avi', 'video/quicktime', 'video/x-msvideo'];
-  const videoExts = ['.mp4', '.avi', '.mov'];
+  const videoTypes = ['video/mp4', 'video/avi', 'video/quicktime', 'video/x-msvideo', 'video/x-matroska', 'video/mkv'];
+  const videoExts = ['.mp4', '.avi', '.mov', '.mkv'];
   const ext = '.' + file.name.split('.').pop().toLowerCase();
   return videoTypes.includes(file.type) || videoExts.includes(ext);
 }
@@ -1356,12 +1356,35 @@ document.addEventListener('DOMContentLoaded', function() {
         updateFileProgress(index, 'uploading', pct);
       }
 
+      uploadProgressStatus.textContent = `Processing ${file.name}: merging chunks...`;
       const complete = await fetch('/api/videos/chunk/complete', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ uploadId })
+        body: JSON.stringify({ uploadId, async: true })
       });
       const completeData = await complete.json();
+      if (!complete.ok || !completeData.success) {
+        return { success: false, error: completeData.error };
+      }
+      if (completeData.processing && completeData.jobId) {
+        while (true) {
+          await new Promise(r => setTimeout(r, 2000));
+          const statusRes = await fetch(`/api/videos/chunk/complete-status/${encodeURIComponent(completeData.jobId)}`);
+          const statusData = await statusRes.json();
+          if (!statusRes.ok || !statusData.success) {
+            return { success: false, error: statusData.error || 'Failed to finalize upload' };
+          }
+          if (statusData.message) {
+            uploadProgressStatus.textContent = `${file.name}: ${statusData.message}`;
+          }
+          if (statusData.status === 'complete') {
+            return { success: true, video: statusData.video };
+          }
+          if (statusData.status === 'failed') {
+            return { success: false, error: statusData.error || 'Failed to finalize upload' };
+          }
+        }
+      }
       return { success: completeData.success };
     } catch (e) {
       console.error(e);
@@ -1399,7 +1422,7 @@ document.addEventListener('DOMContentLoaded', function() {
           selectedFileInfo.classList.remove('hidden');
           uploadButton.disabled = false;
         } else {
-          if (currentUploadType === 'video') showToast('error', 'Please upload a valid video file (MP4, AVI, MOV)');
+          if (currentUploadType === 'video') showToast('error', 'Please upload a valid video file (MP4, AVI, MOV, MKV)');
           else showToast('error', 'Please upload a valid audio file (MP3, WAV, AAC, M4A, OGG, FLAC)');
         }
       }

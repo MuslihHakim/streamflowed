@@ -7,6 +7,15 @@ let isStreamKeyValid = true;
 let currentPlatform = 'Custom';
 let audioCodecWarningActive = false;
 
+function escapeHtml(value) {
+  return String(value ?? '')
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
 function openNewStreamModal() {
   const modal = document.getElementById('newStreamModal');
   document.body.style.overflow = 'hidden';
@@ -97,8 +106,8 @@ function selectVideo(video) {
       playlistInfo += ` • ${video.audioCount} background music`;
     }
     const playbackMode = video.is_shuffle ? 'Shuffle' : 'Sequential';
-    if (desktopEmptyContent) desktopEmptyContent.innerHTML = `<i class="ti ti-playlist text-4xl text-blue-400 mb-2"></i><p class="text-sm text-gray-300 font-medium">${video.name}</p><p class="text-xs text-blue-300 mt-1">${playlistInfo}</p><p class="text-xs text-gray-400 mt-0.5">${playbackMode} playback</p>`;
-    if (mobileEmptyContent) mobileEmptyContent.innerHTML = `<i class="ti ti-playlist text-4xl text-blue-400 mb-2"></i><p class="text-sm text-gray-300 font-medium">${video.name}</p><p class="text-xs text-blue-300 mt-1">${playlistInfo}</p><p class="text-xs text-gray-400 mt-0.5">${playbackMode} playback</p>`;
+    if (desktopEmptyContent) desktopEmptyContent.innerHTML = `<i class="ti ti-playlist text-4xl text-blue-400 mb-2"></i><p class="text-sm text-gray-300 font-medium">${escapeHtml(video.name)}</p><p class="text-xs text-blue-300 mt-1">${escapeHtml(playlistInfo)}</p><p class="text-xs text-gray-400 mt-0.5">${escapeHtml(playbackMode)} playback</p>`;
+    if (mobileEmptyContent) mobileEmptyContent.innerHTML = `<i class="ti ti-playlist text-4xl text-blue-400 mb-2"></i><p class="text-sm text-gray-300 font-medium">${escapeHtml(video.name)}</p><p class="text-xs text-blue-300 mt-1">${escapeHtml(playlistInfo)}</p><p class="text-xs text-gray-400 mt-0.5">${escapeHtml(playbackMode)} playback</p>`;
     hideAudioCodecWarning();
   } else {
     desktopPreview.classList.remove('hidden'); mobilePreview.classList.remove('hidden');
@@ -162,7 +171,7 @@ function displayFilteredVideos(videos) {
       if (item.audioCount && item.audioCount > 0) {
         countText += ` • ${item.audioCount} audio`;
       }
-      button.innerHTML = `<div class="w-16 h-10 bg-primary/20 rounded overflow-hidden flex-shrink-0 flex items-center justify-center"><i class="ti ti-playlist text-primary text-lg"></i></div><div class="flex-1 min-w-0"><p class="text-sm text-white truncate">${item.name}</p><p class="text-xs text-gray-400">${countText}</p></div>`;
+      button.innerHTML = `<div class="w-16 h-10 bg-primary/20 rounded overflow-hidden flex-shrink-0 flex items-center justify-center"><i class="ti ti-playlist text-primary text-lg"></i></div><div class="flex-1 min-w-0"><p class="text-sm text-white truncate">${escapeHtml(item.name)}</p><p class="text-xs text-gray-400">${escapeHtml(countText)}</p></div>`;
       container.appendChild(button);
     });
   }
@@ -181,7 +190,7 @@ function displayFilteredVideos(videos) {
       button.type = 'button';
       button.className = 'w-full flex items-center gap-3 p-2 rounded-lg hover:bg-dark-600 cursor-pointer transition-colors text-left';
       button.onclick = () => selectVideo(item);
-      button.innerHTML = `<div class="w-16 h-10 bg-dark-800 rounded overflow-hidden flex-shrink-0"><img src="${item.thumbnail || '/images/default-video-thumbnail.svg'}" class="w-full h-full object-cover" alt="${item.name}" onerror="this.src='/images/default-video-thumbnail.svg'"></div><div class="flex-1 min-w-0"><p class="text-sm text-white truncate">${item.name}</p><p class="text-xs text-gray-400">${item.duration || '0:00'}</p></div>`;
+      button.innerHTML = `<div class="w-16 h-10 bg-dark-800 rounded overflow-hidden flex-shrink-0"><img src="${escapeHtml(item.thumbnail || '/images/default-video-thumbnail.svg')}" class="w-full h-full object-cover" alt="${escapeHtml(item.name)}" onerror="this.src='/images/default-video-thumbnail.svg'"></div><div class="flex-1 min-w-0"><p class="text-sm text-white truncate">${escapeHtml(item.name)}</p><p class="text-xs text-gray-400">${escapeHtml(item.duration || '0:00')}</p></div>`;
       container.appendChild(button);
     });
   }
@@ -361,7 +370,8 @@ function isYoutubeRtmpUrl(url) {
 
 function isAudioCodecCompatible(audioCodec) {
   if (!audioCodec) return true;
-  return audioCodec.toLowerCase().includes('aac');
+  const normalized = audioCodec.toLowerCase();
+  return normalized.includes('aac') || normalized.includes('mp3');
 }
 
 function showAudioCodecWarning(audioCodec) {

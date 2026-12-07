@@ -25,12 +25,14 @@ class Video {
       db.run(
         `INSERT INTO videos (
           id, title, filepath, thumbnail_path, file_size, 
-          duration, format, resolution, bitrate, fps, user_id, folder_id,
+          duration, format, resolution, bitrate, fps, video_codec, audio_codec, pix_fmt, user_id, folder_id,
           created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         [
           id, data.title, data.filepath, data.thumbnail_path, data.file_size,
-          data.duration, data.format, data.resolution, data.bitrate, data.fps, data.user_id, data.folder_id || null,
+          data.duration, data.format, data.resolution, data.bitrate, data.fps,
+          data.video_codec || null, data.audio_codec || null, data.pix_fmt || null,
+          data.user_id, data.folder_id || null,
           now, now
         ],
         function (err) {

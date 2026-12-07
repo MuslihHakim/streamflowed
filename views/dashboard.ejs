@@ -416,7 +416,7 @@
                       <i class="ti ti-alert-triangle text-yellow-500 text-sm mt-0.5 mr-2 flex-shrink-0"></i>
                       <div>
                         <p class="text-yellow-200 text-xs font-medium">Advanced Settings Warning</p>
-                        <p class="text-yellow-300/80 text-xs mt-1">Using advanced settings will make the streaming process more resource-intensive</p>
+                        <p class="text-yellow-300/80 text-xs mt-1">Re-encoding is CPU-intensive. For 4K (2160p) streams on a CPU-only VPS, keep Advanced Settings OFF (Copy Mode) and upload pre-encoded H.264/HEVC video to avoid CPU overload or buffering.</p>
                       </div>
                     </div>
                   </div>
@@ -434,15 +434,21 @@
                           <option value="12000">12000 kbps</option>
                           <option value="15000">15000 kbps</option>
                           <option value="20000">20000 kbps</option>
+                          <option value="25000">25000 kbps (4K)</option>
+                          <option value="30000">30000 kbps (4K)</option>
+                          <option value="35000">35000 kbps (4K)</option>
+                          <option value="40000">40000 kbps (4K60)</option>
+                          <option value="45000">45000 kbps (4K60)</option>
+                          <option value="51000">51000 kbps (4K60)</option>
                         </select>
                       </div>
                       <div>
                         <label class="text-xs text-gray-400 block mb-1">Frame Rate</label>
                         <select name="fps" id="fpsSelect"
                           class="w-full h-[42px] px-4 bg-dark-700 border border-gray-600 rounded-lg focus:border-primary focus:ring-1 focus:ring-primary text-sm">
+                          <option value="24">24 FPS</option>
                           <option value="30" selected>30 FPS</option>
                           <option value="60">60 FPS</option>
-                          <option value="120">120 FPS</option>
                         </select>
                       </div>
                       <div>
@@ -896,7 +902,7 @@
                       <i class="ti ti-alert-triangle text-yellow-500 text-sm mt-0.5 mr-2 flex-shrink-0"></i>
                       <div>
                         <p class="text-yellow-200 text-xs font-medium">Advanced Settings Warning</p>
-                        <p class="text-yellow-300/80 text-xs mt-1">Using advanced settings will make the streaming process more resource-intensive</p>
+                        <p class="text-yellow-300/80 text-xs mt-1">Re-encoding is CPU-intensive. For 4K (2160p) streams on a CPU-only VPS, keep Advanced Settings OFF (Copy Mode) and upload pre-encoded H.264/HEVC video to avoid CPU overload or buffering.</p>
                       </div>
                     </div>
                   </div>
@@ -914,15 +920,21 @@
                           <option value="12000">12000 kbps</option>
                           <option value="15000">15000 kbps</option>
                           <option value="20000">20000 kbps</option>
+                          <option value="25000">25000 kbps (4K)</option>
+                          <option value="30000">30000 kbps (4K)</option>
+                          <option value="35000">35000 kbps (4K)</option>
+                          <option value="40000">40000 kbps (4K60)</option>
+                          <option value="45000">45000 kbps (4K60)</option>
+                          <option value="51000">51000 kbps (4K60)</option>
                         </select>
                       </div>
                       <div>
                         <label class="text-xs text-gray-400 block mb-1">Frame Rate</label>
                         <select name="fps" id="editFps"
                           class="w-full h-[42px] px-4 bg-dark-700 border border-gray-600 rounded-lg focus:border-primary focus:ring-1 focus:ring-primary text-sm">
+                          <option value="24">24 FPS</option>
                           <option value="30">30 FPS</option>
                           <option value="60">60 FPS</option>
-                          <option value="120">120 FPS</option>
                         </select>
                       </div>
                       <div>
@@ -3779,7 +3791,7 @@
             fps: document.getElementById('editFps').value,
             loopVideo: document.getElementById('editLoopVideo').checked,
             orientation: currentEditOrientation,
-            resolution: document.getElementById('editCurrentResolution').textContent,
+            resolution: document.getElementById('editCurrentResolution').textContent.trim().split(' ')[0],
             useAdvancedSettings: !document.getElementById('editAdvancedSettingsContent').classList.contains('hidden')
           };
           const scheduleStartTime = document.getElementById('editScheduleStartTime').value;
