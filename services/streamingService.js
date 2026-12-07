@@ -1126,7 +1126,7 @@ async function startStream(streamId, isRetry = false, baseUrl = null) {
 
       if (isManualStop) {
         manuallyStoppingStreams.delete(streamId);
-        if (!restartingStreams.has(streamId)) {
+        if (!restartingStreams.has(streamId) && !isRetry) {
           cleanupStreamData(streamId);
         }
         return;
