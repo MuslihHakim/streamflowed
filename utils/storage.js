@@ -37,10 +37,41 @@ const getUniqueFilenameWithNumber = (originalFilename, targetDir) => {
   
   return finalFilename;
 };
+
+async function cleanupOrphanCloudTempFiles(maxAgeMs = 6 * 60 * 60 * 1000) {
+  const videosDir = paths.videos;
+  if (!await fs.pathExists(videosDir)) {
+    return 0;
+  }
+
+  let removed = 0;
+  try {
+    const entries = await fs.readdir(videosDir);
+    const now = Date.now();
+    for (const entry of entries) {
+      if (!/^temp_\d{13}_[a-z0-9]{1,12}$/.test(entry)) {
+        continue;
+      }
+      const filePath = path.join(videosDir, entry);
+      try {
+        const stat = await fs.stat(filePath);
+        if (stat.isFile() && (now - stat.mtimeMs) >= maxAgeMs) {
+          await fs.remove(filePath).catch(() => {});
+          removed++;
+        }
+      } catch (e) { }
+    }
+  } catch (error) {
+    console.error('Error cleaning up orphan cloud temp files:', error);
+  }
+  return removed;
+}
+
 module.exports = {
   ensureDirectories,
   getUniqueFilename,
   getUniqueFilenameWithNumber,
+  cleanupOrphanCloudTempFiles,
   paths: {
     videos: path.join(__dirname, '../public/uploads/videos'),
     thumbnails: path.join(__dirname, '../public/uploads/thumbnails'),

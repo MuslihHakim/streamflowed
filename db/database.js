@@ -20,6 +20,8 @@ function createTables() {
       db.run('PRAGMA journal_mode = WAL');
       db.run('PRAGMA synchronous = NORMAL');
       db.run('PRAGMA foreign_keys = ON');
+      db.run('PRAGMA wal_autocheckpoint = 1000');
+      db.run('PRAGMA journal_size_limit = 67108864');
       db.run(`CREATE TABLE IF NOT EXISTS users (
         id TEXT PRIMARY KEY,
         username TEXT UNIQUE NOT NULL,
@@ -418,6 +420,19 @@ function checkIfUsersExist() {
     });
   });
 }
+async function checkpointWal(mode = 'PASSIVE') {
+  const ALLOWED = new Set(['PASSIVE', 'FULL', 'RESTART', 'TRUNCATE']);
+  const safeMode = ALLOWED.has(mode) ? mode : 'PASSIVE';
+  return new Promise((resolve) => {
+    db.run(`PRAGMA wal_checkpoint(${safeMode})`, (err) => {
+      if (err) {
+        console.error(`WAL checkpoint (${safeMode}) warning:`, err.message);
+      }
+      resolve(!err);
+    });
+  });
+}
+
 async function initializeDatabase() {
   await createTables();
   console.log('Database tables initialized successfully');
@@ -426,5 +441,6 @@ async function initializeDatabase() {
 module.exports = {
   db,
   checkIfUsersExist,
-  initializeDatabase
+  initializeDatabase,
+  checkpointWal
 };

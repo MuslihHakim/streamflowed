@@ -402,13 +402,18 @@ async function startRotationStream(rotation, item) {
       try {
         const thumbnailPath = path.join(__dirname, '..', 'public', 'uploads', 'thumbnails', thumbnailToUpload);
         if (fs.existsSync(thumbnailPath)) {
-          await youtube.thumbnails.set({
-            videoId: broadcast.id,
-            media: {
-              mimeType: 'image/jpeg',
-              body: fs.createReadStream(thumbnailPath)
-            }
-          });
+          const thumbnailStream = fs.createReadStream(thumbnailPath);
+          try {
+            await youtube.thumbnails.set({
+              videoId: broadcast.id,
+              media: {
+                mimeType: 'image/jpeg',
+                body: thumbnailStream
+              }
+            });
+          } finally {
+            thumbnailStream.destroy();
+          }
         }
       } catch (thumbError) {
         console.error('[RotationService] Error setting thumbnail:', thumbError.message);

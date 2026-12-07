@@ -21,12 +21,12 @@ const bcrypt = require('bcrypt');
 const { body, validationResult } = require('express-validator');
 const rateLimit = require('express-rate-limit');
 const User = require('./models/User');
-const { db, checkIfUsersExist, initializeDatabase } = require('./db/database');
+const { db, checkIfUsersExist, initializeDatabase, checkpointWal } = require('./db/database');
 const systemMonitor = require('./services/systemMonitor');
 const { uploadVideo, upload, uploadThumbnail, uploadAudio } = require('./middleware/uploadMiddleware');
 const chunkUploadService = require('./services/chunkUploadService');
 const audioConverter = require('./services/audioConverter');
-const { ensureDirectories } = require('./utils/storage');
+const { ensureDirectories, cleanupOrphanCloudTempFiles } = require('./utils/storage');
 const { getVideoInfo, extractVideoMetadata, generateThumbnail, generateImageThumbnail } = require('./utils/videoProcessor');
 const Video = require('./models/Video');
 const MediaFolder = require('./models/MediaFolder');
@@ -321,7 +321,14 @@ app.use('/uploads/avatars', (req, res, next) => {
     else if (ext === '.gif') contentType = 'image/gif';
     res.header('Content-Type', contentType);
     res.header('Cache-Control', 'max-age=60, must-revalidate');
-    fs.createReadStream(file).pipe(res);
+    const avatarStream = fs.createReadStream(file);
+    res.on('close', () => avatarStream.destroy());
+    avatarStream.on('error', (err) => {
+      console.error('Avatar read error:', err);
+      if (!res.headersSent) res.status(500).end();
+      else res.end();
+    });
+    avatarStream.pipe(res);
   } else {
     next();
   }
@@ -791,10 +798,30 @@ async function findLiveStreamConflictsForVideos(userId, videoIds) {
 
   const targetIdSet = new Set(targetIds);
   const liveStreams = await Stream.findAll(userId, 'live');
+  const candidateStreams = new Map();
+  for (const stream of liveStreams) {
+    if (stream && stream.id) {
+      candidateStreams.set(stream.id, stream);
+    }
+  }
+
+  const runtimeStreamIds = new Set([
+    ...streamingService.getActiveStreams(),
+    ...streamingService.getStartingStreams()
+  ]);
+  for (const streamId of runtimeStreamIds) {
+    if (!candidateStreams.has(streamId)) {
+      const runtimeStream = await Stream.findById(streamId);
+      if (runtimeStream) {
+        candidateStreams.set(streamId, runtimeStream);
+      }
+    }
+  }
+
   const playlistCache = new Map();
   const conflicts = [];
 
-  for (const stream of liveStreams) {
+  for (const stream of candidateStreams.values()) {
     if (!stream || !stream.video_id) {
       continue;
     }
@@ -3978,13 +4005,17 @@ app.put('/api/streams/:id', isAuthenticated, uploadThumbnail.single('thumbnail')
                   const thumbnailPath = path.join(__dirname, 'public', updateData.youtube_thumbnail);
                   if (fs.existsSync(thumbnailPath)) {
                     const thumbnailStream = fs.createReadStream(thumbnailPath);
-                    await youtube.thumbnails.set({
-                      videoId: stream.youtube_broadcast_id,
-                      media: {
-                        mimeType: 'image/jpeg',
-                        body: thumbnailStream
-                      }
-                    });
+                    try {
+                      await youtube.thumbnails.set({
+                        videoId: stream.youtube_broadcast_id,
+                        media: {
+                          mimeType: 'image/jpeg',
+                          body: thumbnailStream
+                        }
+                      });
+                    } finally {
+                      thumbnailStream.destroy();
+                    }
                   }
                 } catch (thumbError) {
                   console.log('Note: Could not upload thumbnail to YouTube:', thumbError.message);
@@ -4114,10 +4145,11 @@ app.delete('/api/streams/:id', isAuthenticated, async (req, res) => {
     if (stream.user_id !== req.session.userId) {
       return res.status(403).json({ success: false, error: 'Not authorized to delete this stream' });
     }
-    if (stream.status === 'live' || streamingService.isStreamActive(stream.id)) {
+    if (stream.status === 'live' || streamingService.isStreamActive(stream.id) || streamingService.isStreamStarting(stream.id)) {
       await streamingService.stopStream(stream.id);
     }
     await Stream.delete(req.params.id, req.session.userId);
+    streamingService.clearStreamLogs(req.params.id);
     res.json({ success: true, message: 'Stream deleted successfully' });
   } catch (error) {
     console.error('Error deleting stream:', error);
@@ -4802,6 +4834,36 @@ app.post('/api/rotations/:id/stop', isAuthenticated, async (req, res) => {
   }
 });
 
+let storageMaintenanceInterval = null;
+
+async function runStorageMaintenance({ isStartup = false } = {}) {
+  try {
+    const removedConcat = streamingService.cleanupOrphanTempFiles();
+    const chunkStats = await chunkUploadService.cleanupOldUploads(
+      24 * 60 * 60 * 1000,
+      isStartup ? { completedMaxAgeMs: 0, orphanMaxAgeMs: 0 } : {}
+    );
+    const removedCloudTemp = await cleanupOrphanCloudTempFiles(isStartup ? 0 : 6 * 60 * 60 * 1000);
+    await checkpointWal(isStartup ? 'TRUNCATE' : 'PASSIVE');
+
+    const totalRemoved =
+      (removedConcat || 0) +
+      ((chunkStats && chunkStats.cleanedInfos) || 0) +
+      ((chunkStats && chunkStats.cleanedOrphanChunks) || 0) +
+      (removedCloudTemp || 0);
+
+    if (totalRemoved > 0) {
+      console.log(
+        `Storage maintenance (${isStartup ? 'startup' : 'periodic'}) cleaned ` +
+        `concat=${removedConcat}, uploadInfos=${chunkStats.cleanedInfos}, ` +
+        `orphanChunks=${chunkStats.cleanedOrphanChunks}, cloudTemp=${removedCloudTemp}`
+      );
+    }
+  } catch (error) {
+    console.error('Storage maintenance error:', error);
+  }
+}
+
 const host = process.env.HOST || '0.0.0.0';
 const server = app.listen(port, host, async () => {
   try {
@@ -4830,6 +4892,15 @@ const server = app.listen(port, host, async () => {
     }
   } catch (error) {
     console.error('Error resetting stream statuses:', error);
+  }
+  await runStorageMaintenance({ isStartup: true });
+  storageMaintenanceInterval = setInterval(() => {
+    runStorageMaintenance({ isStartup: false }).catch((err) => {
+      console.error('Storage maintenance error:', err);
+    });
+  }, 60 * 60 * 1000);
+  if (typeof storageMaintenanceInterval.unref === 'function') {
+    storageMaintenanceInterval.unref();
   }
   schedulerService.init(streamingService);
   rotationService.init();
@@ -4860,10 +4931,16 @@ async function shutdownApp(exitCode = 0) {
     fallbackTimer.unref();
   }
 
+  if (storageMaintenanceInterval) {
+    clearInterval(storageMaintenanceInterval);
+    storageMaintenanceInterval = null;
+  }
+
   try {
     schedulerService.shutdown();
     await rotationService.shutdown();
     await streamingService.gracefulShutdown();
+    await checkpointWal('TRUNCATE');
   } catch (err) {
     console.error('Error during service shutdown:', err);
   }

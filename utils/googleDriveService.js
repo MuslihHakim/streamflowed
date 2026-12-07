@@ -340,8 +340,11 @@ async function downloadFile(fileId, progressCallback = null) {
 
           const buffer = Buffer.alloc(512);
           const fd = fs.openSync(tempPath, 'r');
-          fs.readSync(fd, buffer, 0, 512, 0);
-          fs.closeSync(fd);
+          try {
+            fs.readSync(fd, buffer, 0, 512, 0);
+          } finally {
+            fs.closeSync(fd);
+          }
           
           const fileHeader = buffer.toString('utf8', 0, 100).toLowerCase();
           

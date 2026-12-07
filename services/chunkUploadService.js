@@ -180,6 +180,7 @@ async function mergeChunks(uploadId) {
   }
 
   info.status = 'completed';
+  info.lastActivity = Date.now();
   info.finalFilename = finalFilename;
   await fs.writeJson(getInfoPath(uploadId), info);
   return {
@@ -207,32 +208,94 @@ async function cleanupUpload(uploadId) {
   }
 }
 
-async function cleanupOldUploads(maxAgeMs = 24 * 60 * 60 * 1000) {
+async function cleanupOldUploads(maxAgeMs = 24 * 60 * 60 * 1000, options = {}) {
+  const {
+    completedMaxAgeMs = 15 * 60 * 1000,
+    orphanMaxAgeMs = 10 * 60 * 1000
+  } = options;
+  const validUploadIds = new Set();
+  let cleanedInfos = 0;
+  let cleanedOrphanChunks = 0;
+
   try {
-    const files = await fs.readdir(INFO_DIR);
     const now = Date.now();
-    for (const file of files) {
-      if (file.endsWith('.json')) {
+
+    if (await fs.pathExists(INFO_DIR)) {
+      const files = await fs.readdir(INFO_DIR);
+      for (const file of files) {
+        if (!file.endsWith('.json')) {
+          continue;
+        }
         const infoPath = path.join(INFO_DIR, file);
         try {
           const info = await fs.readJson(infoPath);
-          const lastActivity = info.lastActivity || info.createdAt;
-          if (info.status !== 'completed' && (now - lastActivity) > maxAgeMs) {
+          if (!info || !isValidUploadId(info.uploadId)) {
+            await fs.remove(infoPath).catch(() => {});
+            cleanedInfos++;
+            continue;
+          }
+          const lastActivity = info.lastActivity || info.createdAt || 0;
+          if (info.status === 'completed') {
+            if ((now - lastActivity) >= completedMaxAgeMs) {
+              await cleanupUpload(info.uploadId);
+              cleanedInfos++;
+            } else {
+              validUploadIds.add(info.uploadId);
+            }
+          } else if ((now - lastActivity) > maxAgeMs) {
             await cleanupUpload(info.uploadId);
+            cleanedInfos++;
+          } else {
+            validUploadIds.add(info.uploadId);
           }
         } catch (e) {
-          await fs.remove(infoPath);
+          await fs.remove(infoPath).catch(() => {});
+          cleanedInfos++;
+        }
+      }
+    }
+
+    if (await fs.pathExists(TEMP_DIR)) {
+      const tempEntries = await fs.readdir(TEMP_DIR);
+      for (const entry of tempEntries) {
+        const match = entry.match(/^([a-f0-9]{32})_chunk_\d+$/i);
+        if (!match) {
+          continue;
+        }
+        const uploadId = match[1];
+        if (validUploadIds.has(uploadId)) {
+          continue;
+        }
+        if (await fs.pathExists(getInfoPath(uploadId))) {
+          continue;
+        }
+        const chunkFilePath = path.join(TEMP_DIR, entry);
+        try {
+          const stat = await fs.stat(chunkFilePath);
+          if (stat.isFile() && (now - stat.mtimeMs) >= orphanMaxAgeMs) {
+            await fs.remove(chunkFilePath).catch(() => {});
+            cleanedOrphanChunks++;
+          }
+        } catch (statErr) {
+          if (statErr.code !== 'ENOENT') {
+            console.error('Error checking orphan chunk:', statErr);
+          }
         }
       }
     }
   } catch (error) {
     console.error('Error cleaning up old uploads:', error);
   }
+
+  return { cleanedInfos, cleanedOrphanChunks };
 }
 
-setInterval(() => {
+const cleanupInterval = setInterval(() => {
   cleanupOldUploads(24 * 60 * 60 * 1000);
 }, 60 * 60 * 1000);
+if (typeof cleanupInterval.unref === 'function') {
+  cleanupInterval.unref();
+}
 
 module.exports = {
   CHUNK_SIZE,

@@ -971,6 +971,7 @@ async function startStream(streamId, isRetry = false, baseUrl = null) {
   try {
     if (!isRetry) {
       streamRetryCount.set(streamId, 0);
+      manuallyStoppingStreams.delete(streamId);
     }
 
     if (activeStreams.has(streamId)) {
@@ -1022,6 +1023,12 @@ async function startStream(streamId, isRetry = false, baseUrl = null) {
     }
 
     const ffmpegArgs = await buildFFmpegArgs(stream);
+
+    if (manuallyStoppingStreams.has(streamId)) {
+      cleanupTempFiles(streamId);
+      cleanupStreamData(streamId);
+      return { success: false, error: 'Stream start cancelled' };
+    }
 
     addStreamLog(streamId, 'Starting FFmpeg process');
 
@@ -1229,6 +1236,10 @@ async function startStream(streamId, isRetry = false, baseUrl = null) {
     };
   } catch (error) {
     addStreamLog(streamId, `Start failed: ${error.message}`);
+    if (manuallyStoppingStreams.has(streamId)) {
+      manuallyStoppingStreams.delete(streamId);
+      cleanupTempFiles(streamId);
+    }
     if (!isRetry) {
       streamRetryCount.delete(streamId);
     }
@@ -1251,6 +1262,17 @@ async function stopStream(streamId) {
     const stream = await Stream.findById(streamId);
 
     if (!streamData) {
+      if (startingStreams.has(streamId)) {
+        manuallyStoppingStreams.add(streamId);
+        if (stream && stream.status === 'live') {
+          await Stream.updateStatus(streamId, 'offline', stream.user_id);
+          if (schedulerService) {
+            schedulerService.handleStreamStopped(streamId);
+          }
+        }
+        cleanupTempFiles(streamId);
+        return { success: true, message: 'Stream start cancelled' };
+      }
       if (stream && stream.status === 'live') {
         await Stream.updateStatus(streamId, 'offline', stream.user_id);
         if (schedulerService) {
@@ -1311,6 +1333,36 @@ function cleanupTempFiles(streamId) {
   }
 }
 
+function cleanupOrphanTempFiles() {
+  const tempDir = path.join(__dirname, '..', 'temp');
+  if (!fs.existsSync(tempDir)) {
+    return 0;
+  }
+
+  let removed = 0;
+  try {
+    const entries = fs.readdirSync(tempDir);
+    for (const entry of entries) {
+      const match = entry.match(/^playlist(?:_audio)?_(.+)\.txt$/);
+      if (!match) {
+        continue;
+      }
+      const streamId = match[1];
+      if (!activeStreams.has(streamId) && !startingStreams.has(streamId) && !streamRetryCount.has(streamId)) {
+        try {
+          fs.unlinkSync(path.join(tempDir, entry));
+          removed++;
+        } catch (e) { }
+      }
+    }
+  } catch (e) { }
+  return removed;
+}
+
+function clearStreamLogs(streamId) {
+  streamLogs.delete(streamId);
+}
+
 function isStreamActive(streamId) {
   const streamData = activeStreams.get(streamId);
   if (!streamData) return false;
@@ -1325,6 +1377,10 @@ function isStreamActive(streamId) {
 
 function isStreamStarting(streamId) {
   return startingStreams.has(streamId);
+}
+
+function getStartingStreams() {
+  return Array.from(startingStreams);
 }
 
 function getActiveStreams() {
@@ -1606,9 +1662,12 @@ module.exports = {
   buildFFmpegArgsForPlaylist,
   isStreamActive,
   isStreamStarting,
+  getStartingStreams,
   getActiveStreams,
   getActiveStreamInfo,
   getStreamLogs,
+  clearStreamLogs,
+  cleanupOrphanTempFiles,
   syncStreamStatuses,
   healthCheckStreams,
   saveStreamHistory,

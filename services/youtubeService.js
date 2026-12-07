@@ -229,14 +229,18 @@ async function createYouTubeBroadcast(streamId, baseUrl) {
       const thumbnailPath = path.join(projectRoot, 'public', stream.youtube_thumbnail);
       if (fs.existsSync(thumbnailPath)) {
         const thumbnailStream = fs.createReadStream(thumbnailPath);
-        await youtube.thumbnails.set({
-          videoId: broadcast.id,
-          media: {
-            mimeType: 'image/jpeg',
-            body: thumbnailStream
-          }
-        });
-        console.log(`[YouTubeService] Uploaded thumbnail for broadcast ${broadcast.id}`);
+        try {
+          await youtube.thumbnails.set({
+            videoId: broadcast.id,
+            media: {
+              mimeType: 'image/jpeg',
+              body: thumbnailStream
+            }
+          });
+          console.log(`[YouTubeService] Uploaded thumbnail for broadcast ${broadcast.id}`);
+        } finally {
+          thumbnailStream.destroy();
+        }
       }
     } catch (thumbError) {
       console.log('[YouTubeService] Note: Could not upload thumbnail:', thumbError.message);
