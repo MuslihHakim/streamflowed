@@ -20,18 +20,23 @@ function shuffleArray(array) {
 const activeStreams = new Map();
 const streamLogs = new Map();
 const streamRetryCount = new Map();
+const retryTimeouts = new Map();
 const manuallyStoppingStreams = new Set();
 const startingStreams = new Set();
 const restartingStreams = new Set();
 
 const MAX_LOG_LINES = 50;
-const MAX_RETRY_ATTEMPTS = 15;
+const MAX_RECENT_STDERR = 5;
+const MAX_RETRY_ATTEMPTS = Math.max(15, parseInt(process.env.MAX_STREAM_RETRY_ATTEMPTS, 10) || 120);
 const BASE_RETRY_DELAY = 2000;
 const MAX_RETRY_DELAY = 30000;
 const HEALTH_CHECK_INTERVAL = 30000;
+const STALE_THRESHOLD_MS = Math.max(30000, parseInt(process.env.STREAM_STALE_THRESHOLD_MS, 10) || 90 * 1000);
 const SYNC_INTERVAL = 60000;
 const STREAM_START_TIMEOUT = Math.max(15000, parseInt(process.env.STREAM_START_TIMEOUT_MS, 10) || 45000);
 const RETRY_RESET_STABLE_MS = 2 * 60 * 1000;
+const RESUME_STATE_MAX_AGE_MS = Math.max(60000, parseInt(process.env.AUTO_RESUME_MAX_AGE_MS, 10) || 15 * 60 * 1000);
+const RESUME_STATE_PATH = path.join(__dirname, '..', 'temp', 'resume-streams.json');
 
 const YOUTUBE_COPY_ALLOWED_AUDIO_CODECS = new Set(['aac', 'mp3']);
 
@@ -50,14 +55,32 @@ function setSchedulerService(service) {
   }
 }
 
+function redactStreamSecrets(text) {
+  return String(text || '').replace(/(rtmps?:\/\/[^/\s]+\/[^/\s]+\/)[^\s'"]+/gi, '$1[REDACTED]');
+}
+
 function addStreamLog(streamId, message) {
   if (!streamLogs.has(streamId)) {
     streamLogs.set(streamId, []);
   }
+  const safeMessage = redactStreamSecrets(message);
   const logs = streamLogs.get(streamId);
-  logs.push({ timestamp: new Date().toISOString(), message });
+  logs.push({ timestamp: new Date().toISOString(), message: safeMessage });
   if (logs.length > MAX_LOG_LINES) {
     logs.shift();
+  }
+}
+
+function logStreamEvent(streamId, message, level = 'log') {
+  addStreamLog(streamId, message);
+  const safe = redactStreamSecrets(message);
+  const line = `[Stream ${streamId}] ${safe}`;
+  if (level === 'error') {
+    console.error(line);
+  } else if (level === 'warn') {
+    console.warn(line);
+  } else {
+    console.log(line);
   }
 }
 
@@ -66,6 +89,11 @@ function getStreamLogs(streamId) {
 }
 
 function cleanupStreamData(streamId) {
+  const pendingRetry = retryTimeouts.get(streamId);
+  if (pendingRetry) {
+    clearTimeout(pendingRetry);
+    retryTimeouts.delete(streamId);
+  }
   streamRetryCount.delete(streamId);
   manuallyStoppingStreams.delete(streamId);
   startingStreams.delete(streamId);
@@ -899,23 +927,35 @@ async function killFFmpegProcess(streamId, streamData) {
 }
 
 function scheduleRetry(streamId, baseUrl, userId) {
+  const existingRetryTimer = retryTimeouts.get(streamId);
+  if (existingRetryTimer) {
+    clearTimeout(existingRetryTimer);
+    retryTimeouts.delete(streamId);
+  }
+
   const retryCount = streamRetryCount.get(streamId) || 0;
   if (retryCount >= MAX_RETRY_ATTEMPTS) {
-    addStreamLog(streamId, `Max retries (${MAX_RETRY_ATTEMPTS}) reached`);
-    Stream.updateStatus(streamId, 'offline', userId).catch(() => {});
-    if (schedulerService) {
-      schedulerService.handleStreamStopped(streamId);
-    }
-    cleanupTempFiles(streamId);
-    cleanupStreamData(streamId);
+    logStreamEvent(streamId, `Max retries (${MAX_RETRY_ATTEMPTS}) reached, marking stream offline`, 'error');
+    Stream.findById(streamId)
+      .then((s) => (s ? saveStreamHistory(s).catch(() => {}) : null))
+      .catch(() => {})
+      .finally(() => {
+        Stream.updateStatus(streamId, 'offline', userId).catch(() => {});
+        if (schedulerService) {
+          schedulerService.handleStreamStopped(streamId);
+        }
+        cleanupTempFiles(streamId);
+        cleanupStreamData(streamId);
+      });
     return;
   }
 
   streamRetryCount.set(streamId, retryCount + 1);
   const delay = getRetryDelay(retryCount);
-  addStreamLog(streamId, `Retry #${retryCount + 1} in ${Math.round(delay / 1000)}s`);
+  logStreamEvent(streamId, `Retry #${retryCount + 1}/${MAX_RETRY_ATTEMPTS} scheduled in ${Math.round(delay / 1000)}s`, 'warn');
 
-  setTimeout(async () => {
+  const timeoutId = setTimeout(async () => {
+    retryTimeouts.delete(streamId);
     try {
       if (manuallyStoppingStreams.has(streamId)) {
         return;
@@ -931,6 +971,7 @@ function scheduleRetry(streamId, baseUrl, userId) {
       if (latestStream.end_time) {
         const endTime = new Date(latestStream.end_time);
         if (endTime.getTime() <= Date.now()) {
+          await saveStreamHistory(latestStream).catch(() => {});
           await Stream.updateStatus(streamId, 'offline', latestStream.user_id);
           if (schedulerService) {
             schedulerService.handleStreamStopped(streamId);
@@ -944,7 +985,7 @@ function scheduleRetry(streamId, baseUrl, userId) {
       const result = await startStream(streamId, true, baseUrl);
       if (!result.success) {
         if (result.code === 'UNSUPPORTED_COPY_MODE_MEDIA') {
-          addStreamLog(streamId, `Stopping retries: ${result.error}`);
+          logStreamEvent(streamId, `Stopping retries: ${result.error}`, 'error');
           await Stream.updateStatus(streamId, 'offline', latestStream.user_id);
           if (schedulerService) {
             schedulerService.handleStreamStopped(streamId);
@@ -959,9 +1000,13 @@ function scheduleRetry(streamId, baseUrl, userId) {
       scheduleRetry(streamId, baseUrl, userId);
     }
   }, delay);
+  retryTimeouts.set(streamId, timeoutId);
 }
 
-async function startStream(streamId, isRetry = false, baseUrl = null) {
+async function startStream(streamId, isRetry = false, baseUrl = null, options = {}) {
+  const isResume = Boolean(options && options.isResume);
+  const preserveStartTime = options && options.preserveStartTime ? options.preserveStartTime : null;
+
   if (startingStreams.has(streamId)) {
     return { success: false, error: 'Stream start is already in progress' };
   }
@@ -970,6 +1015,11 @@ async function startStream(streamId, isRetry = false, baseUrl = null) {
 
   try {
     if (!isRetry) {
+      const pendingRetry = retryTimeouts.get(streamId);
+      if (pendingRetry) {
+        clearTimeout(pendingRetry);
+        retryTimeouts.delete(streamId);
+      }
       streamRetryCount.set(streamId, 0);
       manuallyStoppingStreams.delete(streamId);
     }
@@ -980,7 +1030,7 @@ async function startStream(streamId, isRetry = false, baseUrl = null) {
         if (!isRetry) {
           return { success: false, error: 'Stream is already active' };
         }
-        addStreamLog(streamId, 'Killing existing FFmpeg process before restart...');
+        logStreamEvent(streamId, 'Killing existing FFmpeg process before restart...');
         manuallyStoppingStreams.add(streamId);
         await killFFmpegProcess(streamId, existing);
         manuallyStoppingStreams.delete(streamId);
@@ -999,22 +1049,26 @@ async function startStream(streamId, isRetry = false, baseUrl = null) {
     await validateCopyModeCompatibility(stream);
 
     if (stream.is_youtube_api) {
-      const youtubeService = require('./youtubeService');
-      const effectiveBaseUrl = baseUrl || process.env.BASE_URL || 'http://localhost:7575';
+      if ((isRetry || isResume) && stream.youtube_broadcast_id && stream.rtmp_url && stream.stream_key) {
+        logStreamEvent(streamId, `Reusing existing YouTube broadcast ${stream.youtube_broadcast_id}`);
+      } else {
+        const youtubeService = require('./youtubeService');
+        const effectiveBaseUrl = baseUrl || process.env.BASE_URL || 'http://localhost:7575';
 
-      addStreamLog(streamId, 'Creating YouTube broadcast...');
+        logStreamEvent(streamId, 'Creating YouTube broadcast...');
 
-      try {
-        const ytResult = await youtubeService.createYouTubeBroadcast(streamId, effectiveBaseUrl);
-        if (!ytResult.success) {
-          addStreamLog(streamId, `YouTube broadcast failed: ${ytResult.error}`);
-          return { success: false, error: ytResult.error || 'Failed to create YouTube broadcast' };
+        try {
+          const ytResult = await youtubeService.createYouTubeBroadcast(streamId, effectiveBaseUrl);
+          if (!ytResult.success) {
+            logStreamEvent(streamId, `YouTube broadcast failed: ${ytResult.error}`, 'error');
+            return { success: false, error: ytResult.error || 'Failed to create YouTube broadcast' };
+          }
+          stream = await Stream.findById(streamId);
+          logStreamEvent(streamId, `YouTube broadcast created: ${ytResult.broadcastId}`);
+        } catch (ytError) {
+          logStreamEvent(streamId, `YouTube API error: ${ytError.message}`, 'error');
+          return { success: false, error: `YouTube API error: ${ytError.message}` };
         }
-        stream = await Stream.findById(streamId);
-        addStreamLog(streamId, `YouTube broadcast created: ${ytResult.broadcastId}`);
-      } catch (ytError) {
-        addStreamLog(streamId, `YouTube API error: ${ytError.message}`);
-        return { success: false, error: `YouTube API error: ${ytError.message}` };
       }
     }
 
@@ -1048,7 +1102,9 @@ async function startStream(streamId, isRetry = false, baseUrl = null) {
     const startupPromise = waitForStreamStartup(streamId, ffmpegProcess, startupState);
 
     let startTimeIso;
-    if (isRetry && originalStartTime) {
+    if (isResume && preserveStartTime) {
+      startTimeIso = preserveStartTime;
+    } else if (isRetry && originalStartTime) {
       startTimeIso = originalStartTime;
     } else {
       startTimeIso = new Date().toISOString();
@@ -1058,12 +1114,14 @@ async function startStream(streamId, isRetry = false, baseUrl = null) {
     activeStreams.set(streamId, {
       process: ffmpegProcess,
       userId: stream.user_id,
+      title: stream.title || '',
       startTime: startTimeIso,
       endTime: originalEndTime,
       pid: ffmpegProcess.pid,
       startedAt: nowMs,
       lastActivity: nowMs,
-      lastProgressMarker: null
+      lastProgressMarker: null,
+      recentErrors: []
     });
 
     let stderrBuffer = '';
@@ -1093,6 +1151,13 @@ async function startStream(streamId, isRetry = false, baseUrl = null) {
       }
 
       addStreamLog(streamId, `[FFmpeg] ${line}`);
+      const streamData = activeStreams.get(streamId);
+      if (streamData && Array.isArray(streamData.recentErrors)) {
+        streamData.recentErrors.push(redactStreamSecrets(line));
+        if (streamData.recentErrors.length > MAX_RECENT_STDERR) {
+          streamData.recentErrors.shift();
+        }
+      }
 
       const relevantLog = getRelevantStartupLog(line);
       if (relevantLog) {
@@ -1126,10 +1191,19 @@ async function startStream(streamId, isRetry = false, baseUrl = null) {
         stderrBuffer = '';
       }
 
-      addStreamLog(streamId, `FFmpeg exited: code=${code}, signal=${signal}`);
-
+      const exitedData = activeStreams.get(streamId);
       const wasActive = activeStreams.delete(streamId);
       const isManualStop = manuallyStoppingStreams.has(streamId);
+      const uptimeSec = exitedData && exitedData.startedAt ? Math.round((Date.now() - exitedData.startedAt) / 1000) : 0;
+      const errTail = exitedData && exitedData.recentErrors && exitedData.recentErrors.length > 0
+        ? exitedData.recentErrors.slice(-3).join(' | ')
+        : 'none';
+
+      logStreamEvent(
+        streamId,
+        `FFmpeg exited (code=${code}, signal=${signal}, uptime=${uptimeSec}s, manual=${isManualStop}, retry=${isRetry}, tail=${errTail})`,
+        (isManualStop || code === 0) ? 'log' : 'warn'
+      );
 
       if (isManualStop) {
         manuallyStoppingStreams.delete(streamId);
@@ -1154,9 +1228,10 @@ async function startStream(streamId, isRetry = false, baseUrl = null) {
       if (currentStream && currentStream.end_time) {
         const endTime = new Date(currentStream.end_time);
         if (endTime.getTime() <= Date.now()) {
-          addStreamLog(streamId, 'Stream ended - scheduled end time reached');
+          logStreamEvent(streamId, 'Stream ended - scheduled end time reached');
           if (wasActive) {
             try {
+              await saveStreamHistory(currentStream);
               await Stream.updateStatus(streamId, 'offline', currentStream.user_id);
               if (schedulerService) {
                 schedulerService.handleStreamStopped(streamId);
@@ -1190,7 +1265,7 @@ async function startStream(streamId, isRetry = false, baseUrl = null) {
     });
 
     ffmpegProcess.on('error', async (err) => {
-      addStreamLog(streamId, `Process error: ${err.message}`);
+      logStreamEvent(streamId, `Process error: ${err.message}`, 'error');
       startupState.lastErrorLine = err.message;
       if (startupState.reject) {
         startupState.reject(buildStartupFailureMessage(startupState, err.message));
@@ -1223,6 +1298,11 @@ async function startStream(streamId, isRetry = false, baseUrl = null) {
       await Stream.updateStatus(streamId, 'live', stream.user_id, { startTimeOverride: startTimeIso });
     }
 
+    logStreamEvent(
+      streamId,
+      `FFmpeg started (pid=${ffmpegProcess.pid}, title="${stream.title}", mode=${stream.use_advanced_settings ? 'transcode' : 'copy'}, retry=${isRetry}, resume=${isResume})`
+    );
+
     if (schedulerService && originalEndTime) {
       if (typeof schedulerService.scheduleStreamTerminationByEndTime === 'function') {
         schedulerService.scheduleStreamTerminationByEndTime(streamId, originalEndTime, stream.user_id);
@@ -1235,7 +1315,7 @@ async function startStream(streamId, isRetry = false, baseUrl = null) {
       isAdvancedMode: stream.use_advanced_settings
     };
   } catch (error) {
-    addStreamLog(streamId, `Start failed: ${error.message}`);
+    logStreamEvent(streamId, `Start failed: ${error.message}`, 'error');
     if (manuallyStoppingStreams.has(streamId)) {
       manuallyStoppingStreams.delete(streamId);
       cleanupTempFiles(streamId);
@@ -1285,7 +1365,7 @@ async function stopStream(streamId) {
       return { success: false, error: 'Stream is not active' };
     }
 
-    addStreamLog(streamId, 'Stopping stream...');
+    logStreamEvent(streamId, 'Stopping stream...');
     manuallyStoppingStreams.add(streamId);
 
     await killFFmpegProcess(streamId, streamData);
@@ -1361,6 +1441,125 @@ function cleanupOrphanTempFiles() {
 
 function clearStreamLogs(streamId) {
   streamLogs.delete(streamId);
+}
+
+function writeResumeState(entries, filePath = RESUME_STATE_PATH) {
+  try {
+    const validEntries = Array.isArray(entries) ? entries.filter(e => e && e.id) : [];
+    if (validEntries.length === 0) {
+      if (fs.existsSync(filePath)) {
+        fs.unlinkSync(filePath);
+      }
+      return 0;
+    }
+    fs.mkdirSync(path.dirname(filePath), { recursive: true });
+    fs.writeFileSync(
+      filePath,
+      JSON.stringify({ savedAt: Date.now(), streams: validEntries }, null, 2),
+      { mode: 0o600 }
+    );
+    return validEntries.length;
+  } catch (err) {
+    console.error('Failed to write resume state:', err.message);
+    return 0;
+  }
+}
+
+function consumeResumeState(filePath = RESUME_STATE_PATH, maxAgeMs = RESUME_STATE_MAX_AGE_MS) {
+  if (!fs.existsSync(filePath)) {
+    return [];
+  }
+
+  let data = null;
+  try {
+    const raw = fs.readFileSync(filePath, 'utf8');
+    data = JSON.parse(raw);
+  } catch (err) {
+    console.error('Failed to read resume state:', err.message);
+    return [];
+  } finally {
+    try {
+      if (fs.existsSync(filePath)) {
+        fs.unlinkSync(filePath);
+      }
+    } catch (e) { }
+  }
+
+  if (!data || !Array.isArray(data.streams)) {
+    return [];
+  }
+  if (typeof data.savedAt === 'number' && (Date.now() - data.savedAt) > maxAgeMs) {
+    console.warn(`Discarding stale resume state (${Math.round((Date.now() - data.savedAt) / 1000)}s old)`);
+    return [];
+  }
+  return data.streams.filter(entry => entry && typeof entry.id === 'string' && entry.id.trim());
+}
+
+async function resumeInterruptedStreams(entries, baseUrl = null) {
+  const summary = { resumed: [], failed: [], skipped: [] };
+  if (!Array.isArray(entries) || entries.length === 0) {
+    return summary;
+  }
+
+  const deduped = new Map();
+  for (const entry of entries) {
+    if (!entry || !entry.id) continue;
+    const prev = deduped.get(entry.id) || {};
+    deduped.set(entry.id, {
+      id: entry.id,
+      title: entry.title || prev.title || '',
+      userId: entry.userId || prev.userId || null,
+      startTime: entry.startTime || prev.startTime || null,
+      endTime: entry.endTime || prev.endTime || null
+    });
+  }
+
+  for (const entry of deduped.values()) {
+    try {
+      if (entry.endTime && new Date(entry.endTime).getTime() <= Date.now()) {
+        console.log(`[Stream ${entry.id}] Skipping auto-resume: end_time already passed`);
+        summary.skipped.push(entry.id);
+        continue;
+      }
+
+      const stream = await Stream.findById(entry.id);
+      if (!stream) {
+        summary.skipped.push(entry.id);
+        continue;
+      }
+      if (stream.end_time && new Date(stream.end_time).getTime() <= Date.now()) {
+        console.log(`[Stream ${stream.id}] Skipping auto-resume: end_time already passed`);
+        summary.skipped.push(stream.id);
+        continue;
+      }
+      if (isStreamActive(stream.id) || isStreamStarting(stream.id)) {
+        summary.skipped.push(stream.id);
+        continue;
+      }
+
+      const startTimeToKeep = entry.startTime || stream.start_time || new Date().toISOString();
+      console.log(`[Stream ${stream.id}] Auto-resuming interrupted stream "${stream.title}"...`);
+      const res = await startStream(stream.id, false, baseUrl, {
+        isResume: true,
+        preserveStartTime: startTimeToKeep
+      });
+
+      if (res && res.success) {
+        summary.resumed.push(stream.id);
+      } else if (res && res.code === 'UNSUPPORTED_COPY_MODE_MEDIA') {
+        summary.failed.push(stream.id);
+      } else {
+        summary.failed.push(stream.id);
+        await Stream.updateStatus(stream.id, 'live', stream.user_id, { startTimeOverride: startTimeToKeep }).catch(() => {});
+        scheduleRetry(stream.id, baseUrl, stream.user_id);
+      }
+    } catch (err) {
+      console.error(`[Stream ${entry.id}] Auto-resume error:`, err.message);
+      summary.failed.push(entry.id);
+    }
+  }
+
+  return summary;
 }
 
 function isStreamActive(streamId) {
@@ -1466,7 +1665,7 @@ async function syncStreamStatuses() {
 async function healthCheckStreams() {
   try {
     const now = Date.now();
-    const staleThreshold = 5 * 60 * 1000;
+    const staleThreshold = STALE_THRESHOLD_MS;
 
     for (const [streamId, streamData] of activeStreams) {
       if (restartingStreams.has(streamId) || startingStreams.has(streamId)) {
@@ -1474,6 +1673,7 @@ async function healthCheckStreams() {
       }
 
       if (streamData.process && streamData.process.exitCode !== null) {
+        logStreamEvent(streamId, `HealthCheck found exited FFmpeg process (exitCode=${streamData.process.exitCode}), marking offline`, 'warn');
         activeStreams.delete(streamId);
         cleanupTempFiles(streamId);
         const stream = await Stream.findById(streamId);
@@ -1493,7 +1693,11 @@ async function healthCheckStreams() {
       }
 
       if (streamData.lastActivity && (now - streamData.lastActivity) > staleThreshold) {
-        addStreamLog(streamId, 'Stream appears stale, restarting...');
+        logStreamEvent(
+          streamId,
+          `Stream stale for ${Math.round((now - streamData.lastActivity) / 1000)}s (lastProgress=${streamData.lastProgressMarker || 'none'}), restarting FFmpeg...`,
+          'warn'
+        );
 
         const stream = await Stream.findById(streamId);
         if (stream && stream.status === 'live') {
@@ -1622,18 +1826,48 @@ async function gracefulShutdown() {
     healthCheckIntervalId = null;
   }
 
+  for (const timer of retryTimeouts.values()) {
+    clearTimeout(timer);
+  }
+  retryTimeouts.clear();
+
+  const resumeMap = new Map();
+  const nowMs = Date.now();
+  for (const [streamId, streamData] of activeStreams) {
+    if (manuallyStoppingStreams.has(streamId)) continue;
+    if (streamData.endTime && new Date(streamData.endTime).getTime() <= nowMs) continue;
+    resumeMap.set(streamId, {
+      id: streamId,
+      title: streamData.title || '',
+      userId: streamData.userId || null,
+      startTime: streamData.startTime || null,
+      endTime: streamData.endTime || null
+    });
+  }
+  for (const streamId of startingStreams) {
+    if (manuallyStoppingStreams.has(streamId) || resumeMap.has(streamId)) continue;
+    resumeMap.set(streamId, { id: streamId });
+  }
+  for (const streamId of streamRetryCount.keys()) {
+    if (manuallyStoppingStreams.has(streamId) || resumeMap.has(streamId)) continue;
+    resumeMap.set(streamId, { id: streamId });
+  }
+
+  writeResumeState(Array.from(resumeMap.values()));
+
   const streamIds = Array.from(activeStreams.keys());
 
   for (const streamId of streamIds) {
     try {
       const streamData = activeStreams.get(streamId);
 
+      logStreamEvent(streamId, 'Stopping stream for graceful shutdown (queued for auto-resume)...');
       manuallyStoppingStreams.add(streamId);
       await killFFmpegProcess(streamId, streamData);
 
       const stream = await Stream.findById(streamId);
       if (stream) {
-        await Stream.updateStatus(streamId, 'offline', stream.user_id);
+        await Stream.updateStatus(streamId, 'offline', stream.user_id, { preserveEndTime: true });
       }
 
       activeStreams.delete(streamId);
@@ -1644,6 +1878,12 @@ async function gracefulShutdown() {
 }
 
 module.exports = {
+  MAX_RETRY_ATTEMPTS,
+  STALE_THRESHOLD_MS,
+  redactStreamSecrets,
+  writeResumeState,
+  consumeResumeState,
+  resumeInterruptedStreams,
   startStream,
   stopStream,
   validateCopyModeCompatibilityForInput,

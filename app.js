@@ -4882,16 +4882,39 @@ const server = app.listen(port, host, async () => {
   } else {
     console.log(`  http://localhost:${port}`);
   }
+  const interruptedMap = new Map();
   try {
-    const streams = await Stream.findAll(null, 'live');
-    if (streams && streams.length > 0) {
-      console.log(`Resetting ${streams.length} live streams to offline state...`);
-      for (const stream of streams) {
-        await Stream.updateStatus(stream.id, 'offline');
+    const resumeFromFile = streamingService.consumeResumeState();
+    for (const entry of resumeFromFile) {
+      if (entry && entry.id) {
+        interruptedMap.set(entry.id, {
+          id: entry.id,
+          title: entry.title || '',
+          userId: entry.userId || null,
+          startTime: entry.startTime || null,
+          endTime: entry.endTime || null
+        });
+      }
+    }
+
+    const previouslyLive = await Stream.findAll(null, 'live');
+    if (previouslyLive && previouslyLive.length > 0) {
+      console.log(`Resetting ${previouslyLive.length} previously live streams to offline before resume check...`);
+      for (const stream of previouslyLive) {
+        if (!interruptedMap.has(stream.id)) {
+          interruptedMap.set(stream.id, {
+            id: stream.id,
+            title: stream.title || '',
+            userId: stream.user_id || null,
+            startTime: stream.start_time || null,
+            endTime: stream.end_time || null
+          });
+        }
+        await Stream.updateStatus(stream.id, 'offline', stream.user_id, { preserveEndTime: true });
       }
     }
   } catch (error) {
-    console.error('Error resetting stream statuses:', error);
+    console.error('Error checking/resetting interrupted stream statuses:', error);
   }
   await runStorageMaintenance({ isStartup: true });
   storageMaintenanceInterval = setInterval(() => {
@@ -4908,6 +4931,25 @@ const server = app.listen(port, host, async () => {
     await streamingService.syncStreamStatuses();
   } catch (error) {
     console.error('Failed to sync stream statuses:', error);
+  }
+
+  const interruptedStreams = Array.from(interruptedMap.values());
+  if (process.env.AUTO_RESUME_STREAMS !== 'false' && interruptedStreams.length > 0) {
+    const effectiveBaseUrl = process.env.BASE_URL || `http://localhost:${port}`;
+    console.log(`Scheduling auto-resume for ${interruptedStreams.length} interrupted stream(s)...`);
+    const resumeTimer = setTimeout(() => {
+      streamingService
+        .resumeInterruptedStreams(interruptedStreams, effectiveBaseUrl)
+        .then((summary) => {
+          console.log('Auto-resume completed:', JSON.stringify(summary));
+        })
+        .catch((err) => {
+          console.error('Auto-resume error:', err);
+        });
+    }, 1500);
+    if (typeof resumeTimer.unref === 'function') {
+      resumeTimer.unref();
+    }
   }
 });
 
