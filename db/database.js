@@ -19,7 +19,10 @@ function createTables() {
     db.serialize(() => {
       db.run('PRAGMA journal_mode = WAL');
       db.run('PRAGMA synchronous = NORMAL');
-      db.run('PRAGMA foreign_keys = ON');
+      // Keep foreign_keys OFF: legacy schema uses polymorphic streams.video_id / stream_history.video_id
+      // (storing either videos.id or playlists.id) and omits ON DELETE SET NULL/CASCADE on several tables.
+      // Referential cleanup is handled explicitly in model delete() methods.
+      db.run('PRAGMA foreign_keys = OFF');
       db.run('PRAGMA wal_autocheckpoint = 1000');
       db.run('PRAGMA journal_size_limit = 67108864');
       db.run(`CREATE TABLE IF NOT EXISTS users (

@@ -129,15 +129,20 @@ class Playlist {
     });
   }
 
-  static delete(id) {
-    return new Promise((resolve, reject) => {
-      db.run('DELETE FROM playlists WHERE id = ?', [id], function (err) {
-        if (err) {
-          return reject(err);
-        }
-        resolve({ deleted: this.changes > 0 });
+  static async delete(id) {
+    const run = (sql, params) => new Promise((resolve, reject) => {
+      db.run(sql, params, function (err) {
+        if (err) return reject(err);
+        resolve(this.changes);
       });
     });
+
+    await run('DELETE FROM playlist_videos WHERE playlist_id = ?', [id]);
+    await run('DELETE FROM playlist_audios WHERE playlist_id = ?', [id]);
+    await run('UPDATE streams SET video_id = NULL WHERE video_id = ?', [id]);
+    await run('UPDATE stream_history SET video_id = NULL WHERE video_id = ?', [id]);
+    const changes = await run('DELETE FROM playlists WHERE id = ?', [id]);
+    return { deleted: changes > 0 };
   }
 
   static addVideo(playlistId, videoId, position) {

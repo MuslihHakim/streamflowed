@@ -107,25 +107,35 @@ class Video {
       });
     });
   }
-  static delete(id) {
+  static runQuery(sql, params = []) {
     return new Promise((resolve, reject) => {
-      Video.findById(id)
-        .then(video => {
-          if (!video) {
-            return reject(new Error('Video not found'));
-          }
-          db.run('DELETE FROM videos WHERE id = ?', [id], function (err) {
-            if (err) {
-              console.error('Error deleting video from database:', err.message);
-              return reject(err);
-            }
-            Video.removeOwnedAsset(video.filepath);
-            Video.removeOwnedAsset(video.thumbnail_path);
-            resolve({ success: true, id });
-          });
-        })
-        .catch(err => reject(err));
+      db.run(sql, params, function (err) {
+        if (err) {
+          return reject(err);
+        }
+        resolve(this.changes);
+      });
     });
+  }
+  static async delete(id) {
+    const video = await Video.findById(id);
+    if (!video) {
+      throw new Error('Video not found');
+    }
+    try {
+      await Video.runQuery('DELETE FROM playlist_videos WHERE video_id = ?', [id]);
+      await Video.runQuery('DELETE FROM playlist_audios WHERE audio_id = ?', [id]);
+      await Video.runQuery('DELETE FROM rotation_items WHERE video_id = ?', [id]);
+      await Video.runQuery('UPDATE streams SET video_id = NULL WHERE video_id = ?', [id]);
+      await Video.runQuery('UPDATE stream_history SET video_id = NULL WHERE video_id = ?', [id]);
+      await Video.runQuery('DELETE FROM videos WHERE id = ?', [id]);
+    } catch (err) {
+      console.error('Error deleting video from database:', err.message);
+      throw err;
+    }
+    Video.removeOwnedAsset(video.filepath);
+    Video.removeOwnedAsset(video.thumbnail_path);
+    return { success: true, id };
   }
 }
 module.exports = Video;

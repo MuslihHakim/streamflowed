@@ -123,48 +123,65 @@ class User {
     });
   }
 
-  static delete(userId) {
-    return new Promise(async (resolve, reject) => {
-      try {
-        const Video = require('./Video');
-        const Stream = require('./Stream');
-        
-        const userVideos = await Video.findAll(userId);
-        const userStreams = await Stream.findAll(userId);
-        
-        for (const video of userVideos) {
-          try {
-            await Video.delete(video.id);
-          } catch (videoDeleteError) {
-            console.error(`Error deleting video ${video.id}:`, videoDeleteError);
-          }
+  static async delete(userId) {
+    try {
+      const Video = require('./Video');
+      const Stream = require('./Stream');
+      const run = (sql, params) => new Promise((resolve, reject) => {
+        db.run(sql, params, function (err) {
+          if (err) return reject(err);
+          resolve(this.changes);
+        });
+      });
+
+      const userVideos = await Video.findAll(userId);
+      const userStreams = await Stream.findAll(userId);
+
+      for (const video of userVideos) {
+        try {
+          await Video.delete(video.id);
+        } catch (videoDeleteError) {
+          console.error(`Error deleting video ${video.id}:`, videoDeleteError);
         }
-        
-        for (const stream of userStreams) {
-          try {
-            await Stream.delete(stream.id, userId);
-          } catch (streamDeleteError) {
-            console.error(`Error deleting stream ${stream.id}:`, streamDeleteError);
-          }
+      }
+
+      for (const stream of userStreams) {
+        try {
+          await Stream.delete(stream.id, userId);
+        } catch (streamDeleteError) {
+          console.error(`Error deleting stream ${stream.id}:`, streamDeleteError);
         }
-        
+      }
+
+      await run('DELETE FROM stream_history WHERE user_id = ?', [userId]);
+      await run('DELETE FROM playlist_videos WHERE playlist_id IN (SELECT id FROM playlists WHERE user_id = ?)', [userId]);
+      await run('DELETE FROM playlist_audios WHERE playlist_id IN (SELECT id FROM playlists WHERE user_id = ?)', [userId]);
+      await run('DELETE FROM playlists WHERE user_id = ?', [userId]);
+      await run('DELETE FROM rotation_items WHERE rotation_id IN (SELECT id FROM stream_rotations WHERE user_id = ?)', [userId]);
+      await run('DELETE FROM stream_rotations WHERE user_id = ?', [userId]);
+      await run('DELETE FROM media_folders WHERE user_id = ?', [userId]);
+      await run('DELETE FROM youtube_channels WHERE user_id = ?', [userId]);
+
+      await new Promise((resolve, reject) => {
         db.run('DELETE FROM users WHERE id = ?', [userId], function (err) {
           if (err) {
             console.error('Database error in delete:', err);
             return reject(err);
           }
-          resolve({ 
-            id: userId, 
-            deleted: true, 
-            videosDeleted: userVideos.length,
-            streamsDeleted: userStreams.length 
-          });
+          resolve();
         });
-      } catch (error) {
-        console.error('Error in user deletion process:', error);
-        reject(error);
-      }
-    });
+      });
+
+      return {
+        id: userId,
+        deleted: true,
+        videosDeleted: userVideos.length,
+        streamsDeleted: userStreams.length
+      };
+    } catch (error) {
+      console.error('Error in user deletion process:', error);
+      throw error;
+    }
   }
 
   static updateProfile(userId, updateData) {

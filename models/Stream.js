@@ -274,20 +274,41 @@ class Stream {
       });
     });
   }
-  static delete(id, userId) {
-    return new Promise((resolve, reject) => {
-      db.run(
-        'DELETE FROM streams WHERE id = ? AND user_id = ?',
-        [id, userId],
-        function (err) {
-          if (err) {
-            console.error('Error deleting stream:', err.message);
-            return reject(err);
-          }
-          resolve({ success: true, deleted: this.changes > 0 });
+  static async delete(id, userId) {
+    const existing = await new Promise((resolve, reject) => {
+      db.get('SELECT id FROM streams WHERE id = ? AND user_id = ?', [id, userId], (err, row) => {
+        if (err) {
+          console.error('Error deleting stream:', err.message);
+          return reject(err);
         }
-      );
+        resolve(row || null);
+      });
     });
+    if (!existing) {
+      return { success: true, deleted: false };
+    }
+
+    await new Promise((resolve, reject) => {
+      db.run('UPDATE stream_history SET stream_id = NULL WHERE stream_id = ?', [id], (err) => {
+        if (err) {
+          console.error('Error deleting stream:', err.message);
+          return reject(err);
+        }
+        resolve();
+      });
+    });
+
+    const changes = await new Promise((resolve, reject) => {
+      db.run('DELETE FROM streams WHERE id = ? AND user_id = ?', [id, userId], function (err) {
+        if (err) {
+          console.error('Error deleting stream:', err.message);
+          return reject(err);
+        }
+        resolve(this.changes);
+      });
+    });
+
+    return { success: true, deleted: changes > 0 };
   }
   static updateStatus(id, status, userId = null, options = {}) {
     const status_updated_at = new Date().toISOString();
